@@ -4,28 +4,38 @@
 
 class QLabel;
 class QProgressBar;
+class QVariantAnimation;
 
 class MachineCard : public QFrame {
     Q_OBJECT
 public:
     explicit MachineCard(QWidget *parent = nullptr);
+    ~MachineCard() override;
     void setData(const QJsonObject &machine, const QString &userName, bool lowBalance);
     void setSelected(bool selected);
     int machineId() const { return m_id; }
 
 signals:
     void clicked(int machineId);
+    void hoverChanged(bool hovered);
 
 protected:
     void mousePressEvent(QMouseEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void paintEvent(QPaintEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
+    void leaveEvent(QEvent *event) override;
 
 private:
     void polish();
+    // 全局共享的呼吸/闪烁动画，避免每张卡各挂一条动画或阴影特效。
+    static QVariantAnimation *breathAnimation();
+    static QVariantAnimation *blinkAnimation();
 
     int m_id = 0;
     bool m_compact = false;
     bool m_lowBalance = false;
+    bool m_hovered = false;
     QString m_userName;
     QJsonObject m_machine;
     QLabel *m_title = nullptr;

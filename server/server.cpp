@@ -92,9 +92,14 @@ void Server::onRead(QTcpSocket *s) {
             const QJsonObject report = m_billing->handle(reportReq);
             const QString aiId = QUuid::createUuid().toString(QUuid::WithoutBraces);
             m_pendingAi[aiId] = {s, req["id"]};
-            Protocol::send(&m_ai, QJsonObject{
+            QJsonObject aiRequest{
                 {"id", aiId}, {"cmd", "ask"}, {"question", question}, {"report", report["data"]}
-            });
+            };
+            // 临时密钥只透传到 AI 端，不写入数据库、配置或日志；空字段由 AI 端回退到环境变量。
+            for (const QString &key : {QStringLiteral("api_key"), QStringLiteral("base_url"), QStringLiteral("model")}) {
+                if (req.contains(key)) aiRequest[key] = req[key];
+            }
+            Protocol::send(&m_ai, aiRequest);
             QTimer::singleShot(120000, this, [this, aiId] {
                 auto it = m_pendingAi.find(aiId);
                 if (it == m_pendingAi.end()) return;

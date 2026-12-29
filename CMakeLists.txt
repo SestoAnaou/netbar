@@ -28,6 +28,7 @@ add_executable(netbar_client
     client/machinecard.h
     client/floorplanwidget.cpp
     client/floorplanwidget.h
+    client/theme.h
     assets/resources.qrc
 )
 target_link_libraries(netbar_client PRIVATE Qt6::Core Qt6::Network Qt6::Widgets Qt6::Charts)

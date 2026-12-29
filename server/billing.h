@@ -18,7 +18,7 @@ public:
 signals:
     void event(const QJsonObject &msg);   // 推送给所有UI端
 private:
-    struct Session { qint64 next; qint64 price; qint64 fee; int member; };
+    struct Session { qint64 next; qint64 price; qint64 fee; int member; qint64 unit; };
 
     void onTimer();
     void chargeDue(qint64 now);

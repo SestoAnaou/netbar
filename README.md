@@ -4,14 +4,16 @@
 
 ## 功能
 
-- 左侧导航与统一 QSS 主题，营业总览展示收入、时长、在线人数、机位利用率和余额预警。
+- 左侧导航与统一 QSS 主题（深色电竞 + 轻玻璃：深蓝黑渐变背景、青紫光斑、半透明卡片），营业总览展示收入、时长、在线人数、机位利用率和余额预警。
+- 机位卡按状态显示边框与光晕：计费中 2.4s 呼吸灯、余额不足 1s 闪烁，悬停上移 2px；页面切换 200ms 淡入，统计数字 600ms OutCubic 滚动。
 - 已接入项目 Logo、区域等距插图、设施与硬件图标、AI 头像，以及会员和报表空状态插图；包间窄卡片会自动切换紧凑布局。
 - 可缩放网吧平面图：大厅、两个包间、中央走道、大门、收银台、卫生间、储物间和休息区分散布置。
 - 12 个机位按实际空间显示，支持计费动态提示、余额预警，点击后查看区域、CPU、GPU、内存和价格，并完成上机、充值和结算。
 - 会员开户、搜索、充值、余额扣款；散客现金或扫码模拟支付。
 - 按日、月、机位聚合订单数、收入和上机时长，提供收入趋势、机位排行、支付方式图表及 CSV 导出。
 - 余额不足非阻塞通知、自动下机、服务端断线数据保留，重启后补算停机期间费用。
-- 对话式 AI 助手支持历史消息、快捷问题、失败重试和回答复制；UI 将问题及报表发给服务端，由服务端转发给 AI 端调用大模型 API。
+- 对话式 AI 助手支持历史消息、快捷问题、失败重试和回答复制；用户气泡按内容宽度显示，AI 回复逐字输出并支持 Markdown 标题、加粗、列表、引用和代码块排版；UI 将问题及报表发给服务端，由服务端转发给 AI 端调用 DeepSeek API。
+- AI 页面默认折叠 DeepSeek API Key、Base URL 和模型设置。Key 只保存在 UI 内存并随每次请求传递，服务端与 AI 端均不持久化，关闭 UI 后需重新填写。
 
 ## 工程结构
 
@@ -66,19 +68,30 @@ cmake --build build -j 4
 
 ### 1. AI 端
 
-AI 端使用 OpenAI 兼容的 `/chat/completions` 接口，通过环境变量配置：
+AI 端使用 DeepSeek 的 `/chat/completions` 接口。通常无需在命令行填写密钥，直接启动：
 
 ```bash
-export NETBAR_AI_API_KEY="你的 API 密钥"
-export NETBAR_AI_BASE_URL="https://api.openai.com/v1"
-export NETBAR_AI_MODEL="你的模型名称"
 ./netbar_ai
 ```
 
-- `NETBAR_AI_BASE_URL` 默认值：`https://api.openai.com/v1`
-- `NETBAR_AI_MODEL` 默认值：`gpt-4o-mini`
+然后在 UI 的「AI 助手」页面展开「DeepSeek 接口设置」临时填写：
+
+- API Key：密码框输入，仅本次 UI 运行有效，不写入文件、数据库或 Git 配置。
+- Base URL：默认 `https://api.deepseek.com`，远程接口必须使用 HTTPS，本机模拟服务可使用 HTTP。
+- 模型：默认 `deepseek-flash`，可按账号可用模型修改。
+
+每次提问时，UI 将 Key 随请求发给服务端，服务端仅透传，AI 端用于本次 `Authorization: Bearer` 请求后即丢弃。留空 Key 时，AI 端才回退到以下环境变量，便于命令行开发和自动化测试：
+
+```bash
+export NETBAR_AI_API_KEY="你的 API 密钥"
+export NETBAR_AI_BASE_URL="https://api.deepseek.com"
+export NETBAR_AI_MODEL="deepseek-flash"
+./netbar_ai
+```
+
 - `NETBAR_AI_PORT` 默认值：`9100`
-- 密钥只从环境变量读取，不写入源码或数据库。
+- `.env.example` 只提供变量名和占位符；程序不会自动读取 `.env`。
+- 不在日志中输出请求头或密钥；上游错误信息若包含密钥，会被脱敏。
 
 ### 2. 服务端
 
@@ -116,7 +129,13 @@ python3 tests/integration.py
 python3 tests/integration.py /path/to/build
 ```
 
-测试覆盖：上机、重复占用拦截、会员和散客结算、余额提醒与自动下机、停机补算、日/月/机位报表、上机时长与支付方式聚合、连接状态、AI 问答链路和图表 UI 离屏启动。运行前需确保本机 `9000`、`9100` 端口空闲。
+测试覆盖：上机、重复占用拦截、会员和散客结算、余额提醒与自动下机、停机补算、日/月/机位报表、上机时长与支付方式聚合、连接状态、AI 问答链路、临时密钥优先、环境变量兜底、远程 HTTPS 限制、日志脱敏和图表 UI 离屏启动。运行前需确保本机 `9000`、`9100` 端口空闲。
+
+## 上传 GitHub 前的安全说明
+
+仓库中的 `.gitignore` 已排除 `.env`、数据库、日志、构建目录和本地 IDE 配置，只提交 `.env.example` 占位示例。上传前仍应检查源码、测试、README 和截图中不存在真实 Key，并在 GitHub 开启 Secret scanning 与 Push protection。若真实 Key 曾被提交，仅删除文件不够，应立即吊销并更换，同时清理 Git 历史。
+
+当前未实现登录和权限验证，因此服务端与 AI 端均只监听本机地址。不要直接将端口暴露到局域网或公网。
 
 ## 技术点对应代码
 
@@ -130,4 +149,4 @@ python3 tests/integration.py /path/to/build
 | AI 异步转发 | `server/server.cpp` |
 | 大模型 API 调用 | `ai/aiserver.cpp` |
 
-金额统一以整数“分”存储，时间统一使用秒级时间戳。当前未实现登录和权限验证，因此服务端与 AI 端均只监听本机地址。
+金额统一以整数“分”存储，时间统一使用秒级时间戳。

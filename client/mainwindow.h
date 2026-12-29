@@ -23,6 +23,7 @@ class QTableWidget;
 class QTextBrowser;
 class QTextEdit;
 class QTimer;
+class QToolButton;
 class QChart;
 class QChartView;
 
@@ -80,6 +81,9 @@ private:
     void exportReport();
     void askAi();
     void retryAi();
+    void beginAiTyping(const QString &answer, int messageIndex);
+    void advanceAiTyping();
+    void finishAiTyping();
     void renderChat();
 
     void updateLineChart(QChartView *view, const QJsonArray &daily, const QString &title);
@@ -161,11 +165,21 @@ private:
     QChartView *m_reportPaymentChart = nullptr;
 
     QLabel *m_aiStatusLabel = nullptr;
+    QFrame *m_aiSettingsPanel = nullptr;
+    QToolButton *m_aiSettingsButton = nullptr;
+    QLineEdit *m_aiApiKey = nullptr;
+    QLineEdit *m_aiBaseUrl = nullptr;
+    QLineEdit *m_aiModel = nullptr;
+    QLabel *m_aiKeyStatus = nullptr;
     QTextBrowser *m_chatBrowser = nullptr;
     QTextEdit *m_question = nullptr;
     QPushButton *m_aiButton = nullptr;
     QPushButton *m_retryButton = nullptr;
+    QTimer *m_aiTypingTimer = nullptr;
     QList<QJsonObject> m_chatMessages;
     QString m_lastQuestion;
+    QString m_aiFullAnswer;
+    int m_aiTypingIndex = 0;
+    int m_aiTypingMessageIndex = -1;
     bool m_aiRequestActive = false;
 };

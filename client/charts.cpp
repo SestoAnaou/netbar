@@ -4,12 +4,33 @@
 #include <QtCharts>
 #include <algorithm>
 
+namespace {
+// 深色主题坐标轴：次要文字色标签、白 8% 网格线、白 12% 轴线。
+void styleAxis(QAbstractAxis *axis) {
+    axis->setLabelsColor(QColor(QStringLiteral("#94A3B8")));
+    axis->setTitleBrush(QBrush(QColor(QStringLiteral("#94A3B8"))));
+    axis->setGridLineColor(QColor(255, 255, 255, 20));
+    axis->setMinorGridLineColor(QColor(255, 255, 255, 10));
+    axis->setLinePenColor(QColor(255, 255, 255, 31));
+    QFont labelsFont = axis->labelsFont();
+    labelsFont.setPixelSize(11);
+    axis->setLabelsFont(labelsFont);
+}
+}
+
 void MainWindow::replaceChart(QChartView *view, QChart *chart) {
     QChart *old = view->chart();
-    chart->setBackgroundBrush(QBrush(Qt::white));
-    chart->setBackgroundRoundness(12);
-    chart->setMargins(QMargins(12, 12, 12, 12));
-    chart->setTitleFont(QFont(QString(), 12, QFont::Bold));
+    chart->setBackgroundBrush(Qt::transparent);
+    chart->setBackgroundRoundness(0);
+    chart->setPlotAreaBackgroundVisible(false);
+    chart->setMargins(QMargins(8, 8, 8, 8));
+    chart->setTitleBrush(QBrush(QColor(QStringLiteral("#F1F5F9"))));
+    QFont titleFont = chart->titleFont();
+    titleFont.setPixelSize(13);
+    titleFont.setBold(true);
+    chart->setTitleFont(titleFont);
+    chart->legend()->setLabelColor(QColor(QStringLiteral("#94A3B8")));
+    view->setBackgroundBrush(Qt::transparent);
     view->setChart(chart);
     if (old) old->deleteLater();
 }
@@ -23,10 +44,6 @@ void MainWindow::updateLineChart(QChartView *view, const QJsonArray &daily, cons
     });
 
     auto *series = new QLineSeries;
-    series->setColor(QColor(QStringLiteral("#356BFF")));
-    QPen pen(QColor(QStringLiteral("#356BFF")));
-    pen.setWidth(3);
-    series->setPen(pen);
     double maximum = 0.0;
     QDateTime first;
     QDateTime last;
@@ -48,10 +65,22 @@ void MainWindow::updateLineChart(QChartView *view, const QJsonArray &daily, cons
         last = last.addDays(1);
     }
 
+    // 青色曲线 + 向下渐隐的渐变填充：QLineSeries 不支持填充，用 QAreaSeries 承载。
+    auto *lower = new QLineSeries;
+    lower->append(first.toMSecsSinceEpoch(), 0);
+    lower->append(last.toMSecsSinceEpoch(), 0);
+    auto *area = new QAreaSeries(series, lower);
+    QLinearGradient fill(0, 0, 0, 1);
+    fill.setCoordinateMode(QGradient::ObjectBoundingMode);
+    fill.setColorAt(0, QColor(34, 211, 238, 80));
+    fill.setColorAt(1, QColor(34, 211, 238, 0));
+    area->setBrush(fill);
+    area->setPen(QPen(QColor(QStringLiteral("#22D3EE")), 2.5));
+
     auto *chart = new QChart;
     chart->setTitle(title);
     chart->legend()->hide();
-    chart->addSeries(series);
+    chart->addSeries(area);
     auto *axisX = new QDateTimeAxis;
     axisX->setFormat(QStringLiteral("MM-dd"));
     axisX->setTitleText(QStringLiteral("日期"));
@@ -62,10 +91,12 @@ void MainWindow::updateLineChart(QChartView *view, const QJsonArray &daily, cons
     axisY->setLabelFormat(QStringLiteral("%.2f"));
     axisY->setRange(0, qMax(1.0, maximum * 1.2));
     axisY->setMinorTickCount(1);
+    styleAxis(axisX);
+    styleAxis(axisY);
     chart->addAxis(axisX, Qt::AlignBottom);
     chart->addAxis(axisY, Qt::AlignLeft);
-    series->attachAxis(axisX);
-    series->attachAxis(axisY);
+    area->attachAxis(axisX);
+    area->attachAxis(axisY);
     chart->setAnimationOptions(QChart::SeriesAnimations);
     replaceChart(view, chart);
 }
@@ -73,7 +104,12 @@ void MainWindow::updateLineChart(QChartView *view, const QJsonArray &daily, cons
 void MainWindow::updateMachineChart(QChartView *view, const QJsonArray &machines, const QString &title) {
     // Qt 6 图表类位于全局命名空间。
     auto *set = new QBarSet(QStringLiteral("收入（元）"));
-    set->setColor(QColor(QStringLiteral("#24A674")));
+    QLinearGradient barFill(0, 0, 0, 1);
+    barFill.setCoordinateMode(QGradient::ObjectBoundingMode);
+    barFill.setColorAt(0, QColor(QStringLiteral("#22D3EE")));
+    barFill.setColorAt(1, QColor(QStringLiteral("#6366F1")));
+    set->setBrush(barFill);
+    set->setBorderColor(Qt::transparent);
     QStringList categories;
     double maximum = 0.0;
     for (const auto &value : machines) {
@@ -98,6 +134,8 @@ void MainWindow::updateMachineChart(QChartView *view, const QJsonArray &machines
     auto *axisY = new QValueAxis;
     axisY->setLabelFormat(QStringLiteral("%.2f"));
     axisY->setRange(0, qMax(1.0, maximum * 1.2));
+    styleAxis(axisX);
+    styleAxis(axisY);
     chart->addAxis(axisX, Qt::AlignBottom);
     chart->addAxis(axisY, Qt::AlignLeft);
     series->attachAxis(axisX);
@@ -109,13 +147,14 @@ void MainWindow::updateMachineChart(QChartView *view, const QJsonArray &machines
 void MainWindow::updatePaymentChart(QChartView *view, const QJsonArray &payments, const QString &title) {
     // Qt 6 图表类位于全局命名空间。
     auto *series = new QPieSeries;
-    series->setHoleSize(0.42);
+    series->setHoleSize(0.55);
     if (payments.isEmpty()) {
         QPieSlice *slice = series->append(QStringLiteral("暂无数据"), 1);
-        slice->setColor(QColor(QStringLiteral("#DCE3EC")));
+        slice->setColor(QColor(255, 255, 255, 20));
+        slice->setLabelColor(QColor(QStringLiteral("#94A3B8")));
         slice->setLabelVisible(true);
     } else {
-        const QList<QColor> colors{QColor("#356BFF"), QColor("#24A674"), QColor("#E99A2D"), QColor("#8864D8")};
+        const QList<QColor> colors{QColor("#22D3EE"), QColor("#8B5CF6"), QColor("#34D399"), QColor("#FB923C")};
         int index = 0;
         for (const auto &value : payments) {
             const QJsonObject row = value.toObject();
@@ -125,6 +164,9 @@ void MainWindow::updatePaymentChart(QChartView *view, const QJsonArray &payments
             const double income = row["income"].toInteger() / 100.0;
             QPieSlice *slice = series->append(QStringLiteral("%1  %2元").arg(name).arg(income, 0, 'f', 2), income);
             slice->setColor(colors[index++ % colors.size()]);
+            slice->setBorderColor(QColor(QStringLiteral("#111730")));
+            slice->setBorderWidth(2);
+            slice->setLabelColor(QColor(QStringLiteral("#CBD5E1")));
             slice->setLabelVisible(true);
         }
     }

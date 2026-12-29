@@ -71,11 +71,15 @@ class Client:
 
 class MockAiHandler(BaseHTTPRequestHandler):
     requests = []
+    authorizations = []
+    paths = []
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length))
         self.requests.append(payload)
+        self.authorizations.append(self.headers.get("Authorization", ""))
+        self.paths.append(self.path)
         body = json.dumps({
             "choices": [{"message": {"content": "模拟 AI 回答：已收到问题和营业报表。"}}]
         }, ensure_ascii=False).encode()
@@ -123,6 +127,8 @@ def main():
             raise FileNotFoundError(f"找不到可执行文件: {binary}")
 
     MockAiHandler.requests = []
+    MockAiHandler.authorizations = []
+    MockAiHandler.paths = []
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockAiHandler)
     http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     http_thread.start()
@@ -179,6 +185,28 @@ def main():
             answer = assert_ok(client.request("ask_ai", question="分析营业情况", **{"from": 0}))["answer"]
             assert "模拟 AI 回答" in answer
             assert MockAiHandler.requests and "营业报表 JSON" in MockAiHandler.requests[-1]["messages"][-1]["content"]
+            assert MockAiHandler.authorizations[-1] == "Bearer integration-test-key"
+            assert MockAiHandler.requests[-1]["model"] == "integration-test-model"
+            assert MockAiHandler.paths[-1] == "/v1/chat/completions"
+
+            # UI 临时配置优先且仅作用于本次请求，下一次空配置仍回退到环境变量。
+            temporary_key = "temporary-ui-test-key"
+            answer = assert_ok(client.request(
+                "ask_ai", question="使用临时密钥分析", api_key=temporary_key,
+                base_url=f"http://127.0.0.1:{httpd.server_port}/v1", model="deepseek-flash", **{"from": 0}
+            ))["answer"]
+            assert "模拟 AI 回答" in answer
+            assert MockAiHandler.authorizations[-1] == f"Bearer {temporary_key}"
+            assert MockAiHandler.requests[-1]["model"] == "deepseek-flash"
+            assert_ok(client.request("ask_ai", question="恢复环境变量配置", **{"from": 0}))
+            assert MockAiHandler.authorizations[-1] == "Bearer integration-test-key"
+            assert MockAiHandler.requests[-1]["model"] == "integration-test-model"
+
+            request_count = len(MockAiHandler.requests)
+            insecure = client.request("ask_ai", question="拒绝明文远程接口", api_key=temporary_key,
+                                      base_url="http://example.com", model="deepseek-flash", **{"from": 0})
+            assert not insecure.get("ok") and "HTTPS" in insecure.get("error", ""), insecure
+            assert len(MockAiHandler.requests) == request_count
 
             low_member = assert_ok(client.request("add_member", name="低余额会员"))
             assert_ok(client.request("recharge", member_id=low_member, amount=150))
@@ -207,11 +235,17 @@ def main():
             time.sleep(2)
             assert ui.poll() is None, "UI 离屏启动失败"
 
+            for log in (server_log, ai_log, ui_log):
+                log.flush()
+                log.seek(0)
+                content = log.read()
+                assert temporary_key not in content and "integration-test-key" not in content, "日志泄露了 API Key"
+
             print("PASS: 三端编译产物可运行")
             print("PASS: 12 机位配置、包间价格、上机、重复占用拦截、会员/散客结算")
             print("PASS: 余额提醒与自动下机、停机补算")
             print("PASS: 日/月/机位报表、时长与支付方式聚合、连接状态")
-            print("PASS: AI 问答链路、图表 UI 离屏启动")
+            print("PASS: AI 问答、临时密钥优先、环境变量兜底、HTTPS 限制与日志脱敏、图表 UI 离屏启动")
         except Exception:
             for name, log in (("服务端", server_log), ("AI 端", ai_log), ("UI", ui_log)):
                 log.flush()

@@ -94,7 +94,7 @@ bool Billing::open(const QString &path, QString &err) {
     };
     for (const auto &machine : machines) {
         run("INSERT OR IGNORE INTO machine(id,unit_price) VALUES(?,?)", {machine.id, machine.price});
-        run("UPDATE machine SET area=?,cpu=?,gpu=?,memory=? WHERE id=?",
+        run("UPDATE machine SET area=?,cpu=?,gpu=?,memory=? WHERE id=? AND cpu=''",
             {machine.area, machine.cpu, machine.gpu, machine.memory, machine.id});
     }
 
@@ -105,7 +105,7 @@ bool Billing::open(const QString &path, QString &err) {
         const int sid = q.value(0).toInt();
         const qint64 price = q.value(3).toLongLong(), fee = q.value(4).toLongLong();
         const qint64 next = q.value(1).toLongLong() + fee / price * q.value(2).toLongLong();
-        m_sessions[sid] = {next, price, fee, q.value(5).toInt()};
+        m_sessions[sid] = {next, price, fee, q.value(5).toInt(), q.value(2).toLongLong()};
         m_queue.emplace(next, sid);
     }
     m_last = nowSec();
@@ -143,7 +143,7 @@ void Billing::chargeDue(qint64 now) {
             continue;
         }
         s.fee += s.price;
-        s.next += m_unit;
+        s.next += s.unit;
         m_queue.emplace(s.next, sid);
         watchBalance(sid);
     }
@@ -159,7 +159,7 @@ void Billing::watchBalance(int sid) {
     QSqlQuery q = run("SELECT balance FROM member WHERE id=?", {s.member});
     if (!q.next() || q.value(0).toLongLong() >= s.fee + s.price) return;
     const qint64 left = s.next - nowSec();
-    m_wheel.add(sid * 2LL, left - m_unit / 3, [this, sid] {
+    m_wheel.add(sid * 2LL, left - s.unit / 3, [this, sid] {
         emit event({{"event", "low_balance"}, {"session_id", sid}});
     });
     m_wheel.add(sid * 2LL + 1, left, [this, sid] { autoStop(sid); });
@@ -252,7 +252,7 @@ QJsonObject Billing::handle(const QJsonObject &req) {
                           {machine, member ? QVariant(member) : QVariant(), now, m_unit, price, price});
         if (!q.isActive()) return fail("机位占用或该会员已在上机");
         const int sid = q.lastInsertId().toInt();
-        m_sessions[sid] = {now + m_unit, price, price, member};
+        m_sessions[sid] = {now + m_unit, price, price, member, m_unit};
         m_queue.emplace(now + m_unit, sid);
         watchBalance(sid);
         return ok(sid);

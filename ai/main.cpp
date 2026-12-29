@@ -16,9 +16,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     qInfo() << "AI 端已启动，监听本机端口" << port;
-    qInfo() << "API:" << qEnvironmentVariable("NETBAR_AI_BASE_URL", QStringLiteral("https://api.openai.com/v1"))
-            << "模型:" << qEnvironmentVariable("NETBAR_AI_MODEL", QStringLiteral("gpt-4o-mini"));
+    qInfo() << "API:" << qEnvironmentVariable("NETBAR_AI_BASE_URL", QStringLiteral("https://api.deepseek.com"))
+            << "模型:" << qEnvironmentVariable("NETBAR_AI_MODEL", QStringLiteral("deepseek-flash"));
     if (qEnvironmentVariableIsEmpty("NETBAR_AI_API_KEY"))
-        qWarning() << "尚未设置 NETBAR_AI_API_KEY，收到问答请求时会返回配置错误";
+        qInfo() << "未设置环境变量密钥；可在 UI 的 AI 页面临时填写，密钥不会持久化";
     return app.exec();
 }

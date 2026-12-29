@@ -2,18 +2,62 @@
 #include "floorplanwidget.h"
 #include "machinecard.h"
 #include "protocol.h"
+#include "theme.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QSet>
 #include <QStringConverter>
+#include <QTextDocument>
 #include <QTextStream>
 #include <QTimer>
 #include <QtWidgets>
 
+namespace {
+// QTextDocument 负责 CommonMark/GitHub 风格 Markdown；只取 body 内容嵌入现有聊天气泡。
+// 用户输入、加载中和错误消息不走这里，仍按纯文本转义，避免把提示语误当成 Markdown。
+QString markdownFragment(const QString &markdown) {
+    QTextDocument document;
+    document.setMarkdown(markdown);
+    const QString html = document.toHtml();
+    const int bodyTag = html.indexOf(QStringLiteral("<body"), 0, Qt::CaseInsensitive);
+    const int start = bodyTag >= 0 ? html.indexOf(QLatin1Char('>'), bodyTag) + 1 : -1;
+    const int end = html.lastIndexOf(QStringLiteral("</body>"), -1, Qt::CaseInsensitive);
+    if (start > 0 && end > start) return html.mid(start, end - start).trimmed();
+    QString fallback = markdown.toHtmlEscaped();
+    fallback.replace(QLatin1Char('\n'), QStringLiteral("<br>"));
+    return fallback;
+}
+
+// 统计数字滚动：600ms OutCubic，从当前值过渡到目标值；每个 QLabel 复用一条动画。
+void rollStat(QLabel *label, double target, const std::function<QString(double)> &format) {
+    auto *anim = label->findChild<QVariantAnimation *>(QStringLiteral("rollAnim"));
+    if (!anim) {
+        anim = new QVariantAnimation(label);
+        anim->setObjectName(QStringLiteral("rollAnim"));
+        anim->setDuration(600);
+        anim->setEasingCurve(QEasingCurve::OutCubic);
+        QObject::connect(anim, &QVariantAnimation::valueChanged, label, [label, format](const QVariant &value) {
+            label->setText(format(value.toDouble()));
+        });
+        QObject::connect(anim, &QVariantAnimation::finished, label, [label, format] {
+            label->setText(format(label->property("rollValue").toDouble()));
+        });
+    }
+    anim->stop();
+    anim->setStartValue(label->property("rollValue").toDouble());
+    anim->setEndValue(target);
+    label->setProperty("rollValue", target);
+    anim->start();
+}
+}
+
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     applyStyle();
     buildUi();
+    m_aiTypingTimer = new QTimer(this);
+    m_aiTypingTimer->setInterval(24);
+    connect(m_aiTypingTimer, &QTimer::timeout, this, &MainWindow::advanceAiTyping);
 
     connect(&m_socket, &QTcpSocket::readyRead, this, &MainWindow::onReadyRead);
     connect(&m_socket, &QTcpSocket::connected, this, &MainWindow::onConnected);
@@ -36,6 +80,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     m_noticeTimer = new QTimer(this);
     m_noticeTimer->setSingleShot(true);
     connect(m_noticeTimer, &QTimer::timeout, m_noticeLabel, &QLabel::hide);
+    // 连接失败时不会发出 disconnected，因此按状态变化安排重连
+    connect(&m_socket, &QTcpSocket::stateChanged, this, [this](QAbstractSocket::SocketState state) {
+        if (state == QAbstractSocket::UnconnectedState)
+            QTimer::singleShot(2000, this, &MainWindow::connectToServer);
+    });
     connectToServer();
 }
 
@@ -89,7 +138,6 @@ void MainWindow::onDisconnected() {
         m_retryButton->setEnabled(true);
         renderChat();
     }
-    QTimer::singleShot(2000, this, &MainWindow::connectToServer);
 }
 
 bool MainWindow::send(QJsonObject req, Callback callback) {
@@ -144,8 +192,12 @@ void MainWindow::refreshStatus() {
         m_aiConnectionLabel->setProperty("state", connected ? "online" : "offline");
         m_aiConnectionLabel->style()->unpolish(m_aiConnectionLabel);
         m_aiConnectionLabel->style()->polish(m_aiConnectionLabel);
-        m_aiStatusLabel->setText(connected ? QStringLiteral("AI 端已连接，可发送问题")
-            : QStringLiteral("AI 端未连接，基础计费功能不受影响"));
+        if (m_aiTypingTimer && m_aiTypingTimer->isActive()) {
+            m_aiStatusLabel->setText(QStringLiteral("AI 正在逐字输入……"));
+        } else {
+            m_aiStatusLabel->setText(connected ? QStringLiteral("AI 端已连接，可发送问题")
+                : QStringLiteral("AI 端未连接，基础计费功能不受影响"));
+        }
     });
 }
 
@@ -234,12 +286,22 @@ void MainWindow::updateDashboardStats() {
         if (machine["session_id"].isDouble()) ++active;
         if (isLowBalance(machine)) ++warnings;
     }
-    m_todayIncomeValue->setText(QStringLiteral("¥ %1").arg(money(income)));
-    m_todayDurationValue->setText(duration(seconds));
-    m_onlineValue->setText(QStringLiteral("%1 人").arg(active));
+    rollStat(m_todayIncomeValue, income / 100.0, [](double value) {
+        return QStringLiteral("¥ %1").arg(value, 0, 'f', 2);
+    });
+    rollStat(m_todayDurationValue, double(seconds), [](double value) {
+        return MainWindow::duration(qint64(value));
+    });
+    rollStat(m_onlineValue, active, [](double value) {
+        return QStringLiteral("%1 人").arg(qRound(value));
+    });
     const double utilization = m_machines.isEmpty() ? 0.0 : active * 100.0 / m_machines.size();
-    m_utilizationValue->setText(QStringLiteral("%1%").arg(utilization, 0, 'f', 0));
-    m_warningValue->setText(QStringLiteral("%1 个").arg(warnings));
+    rollStat(m_utilizationValue, utilization, [](double value) {
+        return QStringLiteral("%1%").arg(value, 0, 'f', 0);
+    });
+    rollStat(m_warningValue, warnings, [](double value) {
+        return QStringLiteral("%1 个").arg(qRound(value));
+    });
 }
 
 void MainWindow::updateMachineCards() {
@@ -299,7 +361,7 @@ void MainWindow::updateMemberTable() {
         for (int column = 0; column < values.size(); ++column) {
             auto *item = new QTableWidgetItem(values[column]);
             if (column == 0) item->setData(Qt::UserRole, member["id"].toInt());
-            if (warning && (column == 2 || column == 3)) item->setForeground(QColor(QStringLiteral("#B57616")));
+            if (warning && (column == 2 || column == 3)) item->setForeground(QColor(QStringLiteral("#FB923C")));
             m_memberTable->setItem(row, column, item);
         }
         if (member["id"].toInt() == selectedId) m_memberTable->selectRow(row);
@@ -448,13 +510,17 @@ void MainWindow::updateMachinePanel() {
     }
     m_machineAreaImage->setPixmap(areaImage);
     m_machineAreaImage->setVisible(!areaImage.isNull());
+    // 硬件线稿图标染成青色后以 data URI 内嵌，适配深色面板。
+    const QString cpuIcon = tintedIconDataUri(QStringLiteral(":/netbar/images/cpu.png"), QColor(QStringLiteral("#22D3EE")), 36);
+    const QString gpuIcon = tintedIconDataUri(QStringLiteral(":/netbar/images/gpu.png"), QColor(QStringLiteral("#22D3EE")), 36);
+    const QString memoryIcon = tintedIconDataUri(QStringLiteral(":/netbar/images/memory.png"), QColor(QStringLiteral("#22D3EE")), 36);
     m_machineConfig->setText(selected ? QStringLiteral(
         "<table cellspacing='0' cellpadding='1'>"
-        "<tr><td><img src=':/netbar/images/cpu.png' width='18' height='18'></td><td>%1</td></tr>"
-        "<tr><td><img src=':/netbar/images/gpu.png' width='18' height='18'></td><td>%2</td></tr>"
-        "<tr><td><img src=':/netbar/images/memory.png' width='18' height='18'></td><td>%3 内存</td></tr></table>")
-        .arg(machine["cpu"].toString().toHtmlEscaped(), machine["gpu"].toString().toHtmlEscaped(),
-             machine["memory"].toString().toHtmlEscaped()) : QStringLiteral("—"));
+        "<tr><td><img src='%1' width='18' height='18'></td><td>%2</td></tr>"
+        "<tr><td><img src='%3' width='18' height='18'></td><td>%4</td></tr>"
+        "<tr><td><img src='%5' width='18' height='18'></td><td>%6 内存</td></tr></table>")
+        .arg(cpuIcon, machine["cpu"].toString().toHtmlEscaped(), gpuIcon, machine["gpu"].toString().toHtmlEscaped(),
+             memoryIcon, machine["memory"].toString().toHtmlEscaped()) : QStringLiteral("—"));
     m_machineRate->setText(selected ? QStringLiteral("%1 元/单元").arg(money(machine["unit_price"].toInteger())) : QStringLiteral("—"));
     m_machineUser->setText(active ? machineUserName(machine) : selected ? m_userCombo->currentText() : QStringLiteral("—"));
     m_machineStart->setText(active ? dateTime(machine["start_time"].toInteger()) : QStringLiteral("—"));
@@ -568,7 +634,10 @@ void MainWindow::exportReport() {
 }
 
 void MainWindow::askAi() {
-    if (m_aiRequestActive) { notify(QStringLiteral("AI 正在回答，请稍候"), QStringLiteral("info")); return; }
+    if (m_aiRequestActive || (m_aiTypingTimer && m_aiTypingTimer->isActive())) {
+        notify(QStringLiteral("AI 正在回答，请稍候"), QStringLiteral("info"));
+        return;
+    }
     const QString question = m_question->toPlainText().trimmed();
     if (question.isEmpty()) { notify(QStringLiteral("请输入要咨询的问题"), QStringLiteral("warning")); return; }
     m_lastQuestion = question;
@@ -582,22 +651,43 @@ void MainWindow::askAi() {
 
     const qint64 from = QDateTime(m_fromDate->date(), QTime(0, 0)).toSecsSinceEpoch();
     const qint64 to = QDateTime(m_toDate->date(), QTime(23, 59, 59)).toSecsSinceEpoch();
-    const bool sent = send({{"cmd", "ask_ai"}, {"question", question}, {"from", from}, {"to", to}},
+    QJsonObject request{{"cmd", "ask_ai"}, {"question", question}, {"from", from}, {"to", to},
+        {"api_key", m_aiApiKey->text()}, {"base_url", m_aiBaseUrl->text().trimmed()},
+        {"model", m_aiModel->text().trimmed()}};
+    const bool sent = send(std::move(request),
         [this](const QJsonObject &response) {
             m_aiRequestActive = false;
-            m_aiButton->setEnabled(true);
-            m_retryButton->setEnabled(!response["ok"].toBool());
+            int messageIndex = -1;
             for (int i = m_chatMessages.size() - 1; i >= 0; --i) {
                 if (m_chatMessages[i]["state"].toString() == QStringLiteral("loading")) {
-                    m_chatMessages[i]["content"] = response["ok"].toBool()
-                        ? response["data"].toObject()["answer"].toString()
-                        : QStringLiteral("请求失败：%1").arg(response["error"].toString());
-                    m_chatMessages[i]["state"] = response["ok"].toBool() ? QStringLiteral("done") : QStringLiteral("error");
+                    messageIndex = i;
                     break;
                 }
             }
-            renderChat();
-            refreshStatus();
+            if (!response["ok"].toBool()) {
+                if (messageIndex >= 0) {
+                    m_chatMessages[messageIndex]["content"] = QStringLiteral("请求失败：%1").arg(response["error"].toString());
+                    m_chatMessages[messageIndex]["state"] = QStringLiteral("error");
+                }
+                const QString error = response["error"].toString();
+                if (error.contains(QStringLiteral("密钥"), Qt::CaseInsensitive)
+                    || error.contains(QStringLiteral("api"), Qt::CaseInsensitive)
+                    || error.contains(QStringLiteral("key"), Qt::CaseInsensitive)) {
+                    m_aiSettingsButton->setChecked(true);
+                }
+                m_aiButton->setEnabled(true);
+                m_retryButton->setEnabled(true);
+                renderChat();
+                refreshStatus();
+                return;
+            }
+            if (messageIndex >= 0) {
+                beginAiTyping(response["data"].toObject()["answer"].toString(), messageIndex);
+            } else {
+                m_aiButton->setEnabled(true);
+                renderChat();
+                refreshStatus();
+            }
         });
     if (!sent) {
         m_aiRequestActive = false;
@@ -609,6 +699,50 @@ void MainWindow::askAi() {
     }
 }
 
+void MainWindow::beginAiTyping(const QString &answer, int messageIndex) {
+    m_aiTypingTimer->stop();
+    m_aiFullAnswer = answer;
+    m_aiTypingIndex = 0;
+    m_aiTypingMessageIndex = messageIndex;
+    m_chatMessages[messageIndex]["content"] = QString();
+    m_chatMessages[messageIndex]["state"] = QStringLiteral("typing");
+    m_aiButton->setEnabled(false);
+    m_retryButton->setEnabled(false);
+    m_aiStatusLabel->setText(QStringLiteral("AI 正在逐字输入……"));
+    renderChat();
+    if (m_aiFullAnswer.isEmpty()) finishAiTyping();
+    else m_aiTypingTimer->start();
+}
+
+void MainWindow::advanceAiTyping() {
+    if (m_aiTypingMessageIndex < 0 || m_aiTypingMessageIndex >= m_chatMessages.size()) {
+        finishAiTyping();
+        return;
+    }
+    ++m_aiTypingIndex;
+    if (m_aiTypingIndex >= m_aiFullAnswer.size()) {
+        finishAiTyping();
+        return;
+    }
+    m_chatMessages[m_aiTypingMessageIndex]["content"] = m_aiFullAnswer.left(m_aiTypingIndex);
+    renderChat();
+}
+
+void MainWindow::finishAiTyping() {
+    m_aiTypingTimer->stop();
+    if (m_aiTypingMessageIndex >= 0 && m_aiTypingMessageIndex < m_chatMessages.size()) {
+        m_chatMessages[m_aiTypingMessageIndex]["content"] = m_aiFullAnswer;
+        m_chatMessages[m_aiTypingMessageIndex]["state"] = QStringLiteral("done");
+    }
+    m_aiTypingMessageIndex = -1;
+    m_aiTypingIndex = 0;
+    m_aiFullAnswer.clear();
+    m_aiButton->setEnabled(true);
+    m_retryButton->setEnabled(false);
+    renderChat();
+    refreshStatus();
+}
+
 void MainWindow::retryAi() {
     if (m_lastQuestion.isEmpty()) return;
     m_question->setPlainText(m_lastQuestion);
@@ -616,21 +750,59 @@ void MainWindow::retryAi() {
 }
 
 void MainWindow::renderChat() {
-    QString html = QStringLiteral("<html><body style='font-family:sans-serif;font-size:14px;color:#263248;'>");
+    QString html = QStringLiteral("<html><body style='font-family:sans-serif;font-size:14px;color:#E2E8F0;'>");
     for (const QJsonObject &message : m_chatMessages) {
         const bool user = message["role"].toString() == QStringLiteral("user");
-        QString content = message["content"].toString().toHtmlEscaped();
-        content.replace('\n', QStringLiteral("<br>"));
-        const QString background = user ? QStringLiteral("#356BFF") : QStringLiteral("#F0F3F8");
-        const QString color = user ? QStringLiteral("#FFFFFF") : QStringLiteral("#263248");
+        const bool error = message["state"].toString() == QStringLiteral("error");
+        const QString state = message["state"].toString();
+        const QString rawContent = message["content"].toString();
+        QString content;
+        if (!user && !error && (state == QStringLiteral("done") || state == QStringLiteral("typing"))) {
+            content = markdownFragment(rawContent);
+            if (state == QStringLiteral("typing"))
+                content += QStringLiteral("<span style='color:#22D3EE;'>▍</span>");
+        } else {
+            content = rawContent.toHtmlEscaped();
+            content.replace('\n', QStringLiteral("<br>"));
+        }
+        const QString background = user ? QStringLiteral("#6366F1") : QStringLiteral("#1B2340");
+        const QString color = error ? QStringLiteral("#F87171") : user ? QStringLiteral("#FFFFFF") : QStringLiteral("#E2E8F0");
         const QString role = user ? QStringLiteral("我")
             : QStringLiteral("<img src=':/netbar/images/ai_avatar.png' width='24' height='24'> AI 经营助手");
-        html += QStringLiteral("<table width='100%' cellspacing='0' cellpadding='6'><tr><td align='%1'>"
-            "<div style='color:#8A96A8;font-size:11px;'>%2</div>"
-            "<table width='82%' cellspacing='0' cellpadding='12' bgcolor='%3'><tr><td style='color:%4;'>%5</td></tr></table>"
-            "</td></tr></table>").arg(user ? QStringLiteral("right") : QStringLiteral("left"), role, background, color, content);
+        int bubblePercent = 82;
+        if (user) {
+            QFont bubbleFont = m_chatBrowser->font();
+            bubbleFont.setPixelSize(14);
+            const QFontMetrics metrics(bubbleFont);
+            int textWidth = 0;
+            const QStringList lines = rawContent.split(QLatin1Char('\n'));
+            for (const QString &line : lines) textWidth = qMax(textWidth, metrics.horizontalAdvance(line));
+            const int viewportWidth = qMax(300, m_chatBrowser->viewport()->width());
+            bubblePercent = qBound(8, qCeil((textWidth + 34) * 100.0 / viewportWidth) + 2, 68);
+        }
+        const int spacerPercent = 100 - bubblePercent;
+        if (user) {
+            html += QStringLiteral("<table width='100%' cellspacing='0' cellpadding='12'>"
+                "<tr><td colspan='2' align='right'><div style='color:#94A3B8;font-size:11px;'>%1</div></td></tr>"
+                "<tr><td width='%2%'></td><td width='%3%' bgcolor='%4' style='color:%5;'>%6</td></tr></table>")
+                .arg(role).arg(spacerPercent).arg(bubblePercent).arg(background, color, content);
+        } else {
+            html += QStringLiteral("<table width='100%' cellspacing='0' cellpadding='12'>"
+                "<tr><td colspan='2' align='left'><div style='color:#94A3B8;font-size:11px;'>%1</div></td></tr>"
+                "<tr><td width='%2%' bgcolor='%3' style='color:%4;'>%5</td><td width='%6%'></td></tr></table>")
+                .arg(role).arg(bubblePercent).arg(background, color, content).arg(spacerPercent);
+        }
     }
     html += QStringLiteral("</body></html>");
+    m_chatBrowser->document()->setDefaultStyleSheet(QStringLiteral(
+        "p { margin-top:0px; margin-bottom:8px; }"
+        "h1 { color:#F1F5F9; font-size:20px; margin-top:10px; margin-bottom:8px; }"
+        "h2 { color:#F1F5F9; font-size:18px; margin-top:10px; margin-bottom:8px; }"
+        "h3 { color:#F1F5F9; font-size:16px; margin-top:8px; margin-bottom:6px; }"
+        "ul,ol { margin-top:4px; margin-bottom:8px; }"
+        "a { color:#22D3EE; text-decoration:none; }"
+        "pre { color:#E2E8F0; background-color:#0B1020; font-family:monospace; }"
+        "blockquote { color:#CBD5E1; }"));
     m_chatBrowser->setHtml(html);
     m_chatBrowser->verticalScrollBar()->setValue(m_chatBrowser->verticalScrollBar()->maximum());
 }

@@ -9,10 +9,10 @@
 #include <QUrl>
 
 AiServer::AiServer(QObject *parent) : QObject(parent) {
-    m_baseUrl = qEnvironmentVariable("NETBAR_AI_BASE_URL", QStringLiteral("https://api.openai.com/v1"));
+    m_baseUrl = qEnvironmentVariable("NETBAR_AI_BASE_URL", QStringLiteral("https://api.deepseek.com"));
     while (m_baseUrl.endsWith('/')) m_baseUrl.chop(1);
     m_apiKey = qEnvironmentVariable("NETBAR_AI_API_KEY");
-    m_model = qEnvironmentVariable("NETBAR_AI_MODEL", QStringLiteral("gpt-4o-mini"));
+    m_model = qEnvironmentVariable("NETBAR_AI_MODEL", QStringLiteral("deepseek-flash"));
     connect(&m_server, &QTcpServer::newConnection, this, &AiServer::onConnect);
 }
 
@@ -56,8 +56,26 @@ void AiServer::handleAsk(QTcpSocket *client, const QJsonObject &request) {
         sendError(client, id, QStringLiteral("问题不能为空"));
         return;
     }
-    if (m_apiKey.isEmpty()) {
-        sendError(client, id, QStringLiteral("AI 端未设置 NETBAR_AI_API_KEY"));
+    // UI 传入的配置仅用于本次请求；未填写时才回退到 AI 端启动时的环境变量。
+    const QString apiKey = request["api_key"].toString().isEmpty()
+        ? m_apiKey : request["api_key"].toString();
+    QString baseUrl = request["base_url"].toString().trimmed();
+    if (baseUrl.isEmpty()) baseUrl = m_baseUrl;
+    while (baseUrl.endsWith('/')) baseUrl.chop(1);
+    const QString model = request["model"].toString().trimmed().isEmpty()
+        ? m_model : request["model"].toString().trimmed();
+    if (apiKey.isEmpty()) {
+        sendError(client, id, QStringLiteral("请在 UI 的 AI 页面填写 API Key，或设置 NETBAR_AI_API_KEY"));
+        return;
+    }
+    const QUrl endpoint(baseUrl + QStringLiteral("/chat/completions"));
+    const bool loopback = endpoint.host().compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0
+        || endpoint.host() == QStringLiteral("127.0.0.1") || endpoint.host() == QStringLiteral("::1");
+    const bool validScheme = endpoint.scheme() == QStringLiteral("https")
+        || (endpoint.scheme() == QStringLiteral("http") && loopback);
+    if (!endpoint.isValid() || endpoint.host().isEmpty() || !validScheme
+        || endpoint.hasQuery() || endpoint.hasFragment() || !endpoint.userInfo().isEmpty()) {
+        sendError(client, id, QStringLiteral("Base URL 无效；远程接口必须使用 HTTPS，且不能包含查询参数或用户信息"));
         return;
     }
 
@@ -70,18 +88,18 @@ void AiServer::handleAsk(QTcpSocket *client, const QJsonObject &request) {
         QJsonObject{{"role", "user"}, {"content",
             QStringLiteral("问题：%1\n\n营业报表 JSON：%2").arg(question, report)}}
     };
-    const QJsonObject body{{"model", m_model}, {"messages", messages}, {"temperature", 0.2}};
+    const QJsonObject body{{"model", model}, {"messages", messages}, {"temperature", 0.2}, {"stream", false}};
 
-    QNetworkRequest networkRequest(QUrl(m_baseUrl + QStringLiteral("/chat/completions")));
+    QNetworkRequest networkRequest(endpoint);
     networkRequest.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    networkRequest.setRawHeader("Authorization", QByteArray("Bearer ") + m_apiKey.toUtf8());
+    networkRequest.setRawHeader("Authorization", QByteArray("Bearer ") + apiKey.toUtf8());
     QNetworkReply *reply = m_network.post(networkRequest, QJsonDocument(body).toJson(QJsonDocument::Compact));
     QPointer<QTcpSocket> guardedClient(client);
 
     QTimer::singleShot(110000, reply, [reply] {
         if (reply->isRunning()) reply->abort();
     });
-    connect(reply, &QNetworkReply::finished, this, [this, reply, guardedClient, id] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, guardedClient, id, apiKey] {
         const QByteArray raw = reply->readAll();
         const QJsonDocument document = QJsonDocument::fromJson(raw);
         const QJsonObject response = document.object();
@@ -108,6 +126,8 @@ void AiServer::handleAsk(QTcpSocket *client, const QJsonObject &request) {
             error = QStringLiteral("大模型 API 未返回有效回答");
         }
 
+        // 上游错误信息也不允许回显密钥；原始响应和请求头均不写日志。
+        if (!apiKey.isEmpty()) error.replace(apiKey, QStringLiteral("***"));
         if (guardedClient) sendError(guardedClient, id, QStringLiteral("AI 请求失败：%1").arg(error));
         reply->deleteLater();
     });

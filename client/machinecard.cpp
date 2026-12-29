@@ -1,11 +1,33 @@
 #include "machinecard.h"
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QLabel>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QProgressBar>
 #include <QResizeEvent>
+#include <QSet>
 #include <QStyle>
 #include <QVBoxLayout>
+#include <QVariantAnimation>
+
+namespace {
+QSet<MachineCard *> &cardRegistry() {
+    static QSet<MachineCard *> registry;
+    return registry;
+}
+
+QVariantAnimation *makeGlowAnimation(int duration, double peak) {
+    auto *animation = new QVariantAnimation(qApp);
+    animation->setDuration(duration);
+    animation->setLoopCount(-1);
+    animation->setEasingCurve(QEasingCurve::InOutSine);
+    animation->setKeyValueAt(0.0, 0.25);
+    animation->setKeyValueAt(0.5, peak);
+    animation->setKeyValueAt(1.0, 0.25);
+    return animation;
+}
+}
 
 MachineCard::MachineCard(QWidget *parent) : QFrame(parent) {
     setObjectName(QStringLiteral("machineCard"));
@@ -14,6 +36,9 @@ MachineCard::MachineCard(QWidget *parent) : QFrame(parent) {
     setCursor(Qt::PointingHandCursor);
     setMinimumSize(90, 90);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    cardRegistry().insert(this);
+    breathAnimation();
+    blinkAnimation();
 
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(16, 14, 16, 14);
@@ -43,6 +68,87 @@ MachineCard::MachineCard(QWidget *parent) : QFrame(parent) {
     m_busy->setTextVisible(false);
     m_busy->setFixedHeight(4);
     layout->addWidget(m_busy);
+}
+
+MachineCard::~MachineCard() {
+    cardRegistry().remove(this);
+}
+
+QVariantAnimation *MachineCard::breathAnimation() {
+    // 计费中呼吸灯：2.4s 周期，光晕透明度 25%–70%。
+    static QVariantAnimation *animation = nullptr;
+    if (!animation) {
+        animation = makeGlowAnimation(2400, 0.70);
+        QObject::connect(animation, &QVariantAnimation::valueChanged, qApp, [](const QVariant &) {
+            for (MachineCard *card : cardRegistry())
+                if (card->property("status").toString() == QLatin1String("active")) card->update();
+        });
+        animation->start();
+    }
+    return animation;
+}
+
+QVariantAnimation *MachineCard::blinkAnimation() {
+    // 余额不足闪烁：1s 周期。
+    static QVariantAnimation *animation = nullptr;
+    if (!animation) {
+        animation = makeGlowAnimation(1000, 0.75);
+        QObject::connect(animation, &QVariantAnimation::valueChanged, qApp, [](const QVariant &) {
+            for (MachineCard *card : cardRegistry())
+                if (card->property("status").toString() == QLatin1String("warning")) card->update();
+        });
+        animation->start();
+    }
+    return animation;
+}
+
+void MachineCard::paintEvent(QPaintEvent *event) {
+    QFrame::paintEvent(event);
+    // 光晕直接画在卡片内侧边缘，比给每张卡挂 QGraphicsDropShadowEffect 更省资源，
+    // 且在 QGraphicsProxyWidget 中不会触发离屏渲染问题。
+    const QString status = property("status").toString();
+    QColor glowColor;
+    double alpha = 0.0;
+    if (status == QLatin1String("active")) {
+        glowColor = QColor(QStringLiteral("#38BDF8"));
+        alpha = breathAnimation()->currentValue().toDouble();
+    } else if (status == QLatin1String("warning")) {
+        glowColor = QColor(QStringLiteral("#FB923C"));
+        alpha = blinkAnimation()->currentValue().toDouble();
+    } else if (m_hovered) {
+        glowColor = QColor(QStringLiteral("#22D3EE"));
+        alpha = 0.35;
+    }
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setBrush(Qt::NoBrush);
+    if (alpha > 0.0) {
+        for (int ring = 0; ring < 3; ++ring) {
+            QColor color = glowColor;
+            color.setAlphaF(alpha * (0.38 - ring * 0.13));
+            painter.setPen(QPen(color, 2));
+            const qreal inset = 2.5 + ring * 2.2;
+            painter.drawRoundedRect(QRectF(rect()).adjusted(inset, inset, -inset, -inset), 10, 10);
+        }
+    }
+    if (m_hovered) {
+        painter.setPen(QPen(QColor(255, 255, 255, 90), 1.5));
+        painter.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), 11, 11);
+    }
+}
+
+void MachineCard::enterEvent(QEnterEvent *event) {
+    m_hovered = true;
+    update();
+    emit hoverChanged(true);
+    QFrame::enterEvent(event);
+}
+
+void MachineCard::leaveEvent(QEvent *event) {
+    m_hovered = false;
+    update();
+    emit hoverChanged(false);
+    QFrame::leaveEvent(event);
 }
 
 void MachineCard::setData(const QJsonObject &machine, const QString &userName, bool lowBalance) {
