@@ -80,7 +80,7 @@ AI 端使用 DeepSeek 的 `/chat/completions` 接口。通常无需在命令行�
 - Base URL：默认 `https://api.deepseek.com`，远程接口必须使用 HTTPS，本机模拟服务可使用 HTTP。
 - 模型：默认 `deepseek-flash`，可按账号可用模型修改。
 
-每次提问时，UI 将 Key 随请求发给服务端，服务端仅透传，AI 端用于本次 `Authorization: Bearer` 请求后即丢弃。留空 Key 时，AI 端才回退到以下环境变量，便于命令行开发和自动化测试：
+每次提问时，UI 将 Key 随请求发给服务端，服务端仅透传，AI 端用于本次 `Authorization: Bearer` 请求后即丢弃。留空 Key 时，AI 端才回退到以下环境变量，便于命令行开发和自动化测试。出于安全考虑，使用环境变量 Key 时，Base URL 固定为 AI 端启动时配置的地址，不接受请求改写；只有显式填写临时 Key 时才能使用请求指定的 Base URL。
 
 ```bash
 export NETBAR_AI_API_KEY="你的 API 密钥"
@@ -92,6 +92,7 @@ export NETBAR_AI_MODEL="deepseek-flash"
 - `NETBAR_AI_PORT` 默认值：`9100`
 - `.env.example` 只提供变量名和占位符；程序不会自动读取 `.env`。
 - 不在日志中输出请求头或密钥；上游错误信息若包含密钥，会被脱敏。
+- AI 回复中的链接仅用于展示，聊天窗口不会自动打开本地或外部链接。
 
 ### 2. 服务端
 
@@ -129,7 +130,7 @@ python3 tests/integration.py
 python3 tests/integration.py /path/to/build
 ```
 
-测试覆盖：上机、重复占用拦截、会员和散客结算、余额提醒与自动下机、停机补算、日/月/机位报表、上机时长与支付方式聚合、连接状态、AI 问答链路、临时密钥优先、环境变量兜底、远程 HTTPS 限制、日志脱敏和图表 UI 离屏启动。运行前需确保本机 `9000`、`9100` 端口空闲。
+测试覆盖：上机、重复占用拦截、会员和散客结算、余额提醒与自动下机、停机补算、日/月/机位报表、上机时长与支付方式聚合、连接状态、AI 问答链路、临时密钥优先、环境变量兜底及固定 Base URL、远程 HTTPS 限制、日志脱敏和图表 UI 离屏启动。运行前需确保本机 `9000`、`9100` 端口空闲。
 
 ## 上传 GitHub 前的安全说明
 
