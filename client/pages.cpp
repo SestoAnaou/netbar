@@ -790,6 +790,8 @@ QWidget *MainWindow::createAiPage() {
     m_chatBrowser = new QTextBrowser(page);
     m_chatBrowser->setObjectName(QStringLiteral("chatBrowser"));
     m_chatBrowser->setOpenExternalLinks(false);
+    // AI 回复中的链接只展示，不自动访问 file:// 等本地或外部地址。
+    m_chatBrowser->setOpenLinks(false);
     layout->addWidget(m_chatBrowser, 1);
     m_question = new QTextEdit(page);
     m_question->setPlaceholderText(QStringLiteral("输入经营问题，AI 将结合报表页所选日期范围的数据回答……"));
