@@ -202,6 +202,18 @@ def main():
             assert MockAiHandler.authorizations[-1] == "Bearer integration-test-key"
             assert MockAiHandler.requests[-1]["model"] == "integration-test-model"
 
+            # 环境变量 Key 只能发往启动时配置的地址，不能被本机请求改写到其他接口。
+            request_count = len(MockAiHandler.requests)
+            redirected = assert_ok(client.request(
+                "ask_ai", question="验证环境变量密钥地址固定", api_key="",
+                base_url="http://localhost:1/v1", model="ignored-model", **{"from": 0}
+            ))
+            assert "模拟 AI 回答" in redirected["answer"]
+            assert len(MockAiHandler.requests) == request_count + 1
+            assert MockAiHandler.authorizations[-1] == "Bearer integration-test-key"
+            assert MockAiHandler.paths[-1] == "/v1/chat/completions"
+            assert MockAiHandler.requests[-1]["model"] == "integration-test-model"
+
             request_count = len(MockAiHandler.requests)
             insecure = client.request("ask_ai", question="拒绝明文远程接口", api_key=temporary_key,
                                       base_url="http://example.com", model="deepseek-flash", **{"from": 0})
