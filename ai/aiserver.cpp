@@ -56,14 +56,15 @@ void AiServer::handleAsk(QTcpSocket *client, const QJsonObject &request) {
         sendError(client, id, QStringLiteral("问题不能为空"));
         return;
     }
-    // UI 传入的配置仅用于本次请求；未填写时才回退到 AI 端启动时的环境变量。
-    const QString apiKey = request["api_key"].toString().isEmpty()
-        ? m_apiKey : request["api_key"].toString();
-    QString baseUrl = request["base_url"].toString().trimmed();
+    // 临时 Key 与其请求地址成对使用；环境变量 Key 绝不能随请求重定向到其他接口。
+    const QString temporaryKey = request["api_key"].toString();
+    const QString apiKey = temporaryKey.isEmpty() ? m_apiKey : temporaryKey;
+    QString baseUrl = temporaryKey.isEmpty() ? m_baseUrl : request["base_url"].toString().trimmed();
     if (baseUrl.isEmpty()) baseUrl = m_baseUrl;
     while (baseUrl.endsWith('/')) baseUrl.chop(1);
-    const QString model = request["model"].toString().trimmed().isEmpty()
-        ? m_model : request["model"].toString().trimmed();
+    // 环境变量 Key 与其地址、模型作为整套配置使用，同样不接受请求改写。
+    const QString requestModel = request["model"].toString().trimmed();
+    const QString model = temporaryKey.isEmpty() || requestModel.isEmpty() ? m_model : requestModel;
     if (apiKey.isEmpty()) {
         sendError(client, id, QStringLiteral("请在 UI 的 AI 页面填写 API Key，或设置 NETBAR_AI_API_KEY"));
         return;
