@@ -1,5 +1,6 @@
 #include "billing.h"
 #include <QDateTime>
+#include <QSet>
 #include <QSqlError>
 #include <QSqlRecord>
 
@@ -46,12 +47,55 @@ bool Billing::open(const QString &path, QString &err) {
         " amount INTEGER NOT NULL, method TEXT NOT NULL, paid_time INTEGER NOT NULL)",
         // 数据库层保证：一台机器、一个会员同时只能有一条未结算记录
         "CREATE UNIQUE INDEX IF NOT EXISTS u_machine ON session(machine_id) WHERE end_time IS NULL",
-        "CREATE UNIQUE INDEX IF NOT EXISTS u_member ON session(member_id) WHERE end_time IS NULL",
-        "INSERT OR IGNORE INTO machine VALUES(1,100),(2,100),(3,100),(4,100),(5,150),(6,150)"
+        "CREATE UNIQUE INDEX IF NOT EXISTS u_member ON session(member_id) WHERE end_time IS NULL"
     };
     for (const auto &s : ddl) {
         QSqlQuery q(m_db);
         if (!q.exec(s)) { err = q.lastError().text(); return false; }
+    }
+
+    // 兼容旧数据库：保留已有账单和机位价格，再补齐展示所需配置字段。
+    QSet<QString> machineColumns;
+    QSqlQuery columnQuery = run("PRAGMA table_info(machine)");
+    while (columnQuery.next()) machineColumns.insert(columnQuery.value(1).toString());
+    auto ensureColumn = [&](const QString &name, const QString &definition) {
+        if (machineColumns.contains(name)) return true;
+        QSqlQuery alter = run(QStringLiteral("ALTER TABLE machine ADD COLUMN %1 %2").arg(name, definition));
+        if (alter.isActive()) return true;
+        err = alter.lastError().text();
+        return false;
+    };
+    if (!ensureColumn(QStringLiteral("area"), QStringLiteral("TEXT NOT NULL DEFAULT '大厅'"))
+        || !ensureColumn(QStringLiteral("cpu"), QStringLiteral("TEXT NOT NULL DEFAULT ''"))
+        || !ensureColumn(QStringLiteral("gpu"), QStringLiteral("TEXT NOT NULL DEFAULT ''"))
+        || !ensureColumn(QStringLiteral("memory"), QStringLiteral("TEXT NOT NULL DEFAULT ''"))) return false;
+
+    struct MachineInfo {
+        int id;
+        int price;
+        const char *area;
+        const char *cpu;
+        const char *gpu;
+        const char *memory;
+    };
+    const MachineInfo machines[] = {
+        {1, 100, "大厅·标准区", "i5-12400F", "RTX 3060", "16 GB"},
+        {2, 100, "大厅·标准区", "i5-12400F", "RTX 3060", "16 GB"},
+        {3, 100, "大厅·标准区", "i5-12400F", "RTX 3060", "16 GB"},
+        {4, 100, "大厅·标准区", "i5-12400F", "RTX 3060", "16 GB"},
+        {5, 150, "大厅·电竞区", "i5-13400F", "RTX 4060", "16 GB"},
+        {6, 150, "大厅·电竞区", "i5-13400F", "RTX 4060", "16 GB"},
+        {7, 150, "大厅·电竞区", "i5-13400F", "RTX 4060", "16 GB"},
+        {8, 150, "大厅·电竞区", "i5-13400F", "RTX 4060", "16 GB"},
+        {9, 200, "包间 A", "i7-13700F", "RTX 4070", "32 GB"},
+        {10, 200, "包间 A", "i7-13700F", "RTX 4070", "32 GB"},
+        {11, 250, "包间 B", "i7-14700F", "RTX 4070 Super", "32 GB"},
+        {12, 250, "包间 B", "i7-14700F", "RTX 4070 Super", "32 GB"}
+    };
+    for (const auto &machine : machines) {
+        run("INSERT OR IGNORE INTO machine(id,unit_price) VALUES(?,?)", {machine.id, machine.price});
+        run("UPDATE machine SET area=?,cpu=?,gpu=?,memory=? WHERE id=?",
+            {machine.area, machine.cpu, machine.gpu, machine.memory, machine.id});
     }
 
     // 重启恢复：重建内存中的队列，并补算停机期间的费用
@@ -171,7 +215,8 @@ QJsonObject Billing::handle(const QJsonObject &req) {
     auto fail = [](const QString &e) { return QJsonObject{{"ok", false}, {"error", e}}; };
 
     if (cmd == "machines")
-        return ok(rows("SELECT m.id, m.unit_price, s.id AS session_id, s.member_id, s.start_time, s.fee"
+        return ok(rows("SELECT m.id, m.unit_price, m.area, m.cpu, m.gpu, m.memory,"
+                       " s.id AS session_id, s.member_id, s.start_time, s.fee"
                        " FROM machine m LEFT JOIN session s ON s.machine_id=m.id AND s.end_time IS NULL"
                        " ORDER BY m.id"));
     if (cmd == "members")
@@ -221,16 +266,21 @@ QJsonObject Billing::handle(const QJsonObject &req) {
     if (cmd == "report") {   // from/to 为秒级时间戳
         const QVariantList range = {req["from"].toInteger(), req["to"].toInteger(nowSec())};
         return ok(QJsonObject{
-            {"daily", rows("SELECT date(paid_time,'unixepoch','localtime') AS day, COUNT(*) AS orders,"
-                           " SUM(amount) AS income FROM bill WHERE paid_time BETWEEN ? AND ?"
+            {"daily", rows("SELECT date(b.paid_time,'unixepoch','localtime') AS day, COUNT(*) AS orders,"
+                           " SUM(b.amount) AS income, SUM(s.end_time-s.start_time) AS seconds FROM bill b"
+                           " JOIN session s ON s.id=b.session_id WHERE b.paid_time BETWEEN ? AND ?"
                            " GROUP BY day ORDER BY day DESC", range)},
-            {"monthly", rows("SELECT strftime('%Y-%m',paid_time,'unixepoch','localtime') AS month,"
-                             " COUNT(*) AS orders, SUM(amount) AS income FROM bill"
-                             " WHERE paid_time BETWEEN ? AND ? GROUP BY month ORDER BY month DESC", range)},
+            {"monthly", rows("SELECT strftime('%Y-%m',b.paid_time,'unixepoch','localtime') AS month,"
+                             " COUNT(*) AS orders, SUM(b.amount) AS income,"
+                             " SUM(s.end_time-s.start_time) AS seconds FROM bill b"
+                             " JOIN session s ON s.id=b.session_id WHERE b.paid_time BETWEEN ? AND ?"
+                             " GROUP BY month ORDER BY month DESC", range)},
             {"machines", rows("SELECT s.machine_id, COUNT(*) AS orders, SUM(b.amount) AS income,"
                               " SUM(s.end_time-s.start_time) AS seconds FROM bill b"
                               " JOIN session s ON s.id=b.session_id WHERE b.paid_time BETWEEN ? AND ?"
-                              " GROUP BY s.machine_id ORDER BY s.machine_id", range)}});
+                              " GROUP BY s.machine_id ORDER BY s.machine_id", range)},
+            {"payments", rows("SELECT method, COUNT(*) AS orders, SUM(amount) AS income FROM bill"
+                              " WHERE paid_time BETWEEN ? AND ? GROUP BY method ORDER BY income DESC", range)}});
     }
     return fail("未知命令");
 }

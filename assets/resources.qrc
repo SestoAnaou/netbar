@@ -1,0 +1,24 @@
+<RCC>
+    <qresource prefix="/netbar">
+        <file alias="images/logo.png">images/logo.png</file>
+        <file alias="images/ai_avatar.png">images/ai_avatar.png</file>
+        <file alias="images/empty_report.png">images/empty_report.png</file>
+        <file alias="images/empty_member.png">images/empty_member.png</file>
+        <file alias="images/standard_hall.jpg">images/standard_hall.jpg</file>
+        <file alias="images/esports_hall.jpg">images/esports_hall.jpg</file>
+        <file alias="images/private_a.jpg">images/private_a.jpg</file>
+        <file alias="images/private_b.jpg">images/private_b.jpg</file>
+        <file alias="images/entrance.png">images/entrance.png</file>
+        <file alias="images/cashier.png">images/cashier.png</file>
+        <file alias="images/toilet.png">images/toilet.png</file>
+        <file alias="images/storage.png">images/storage.png</file>
+        <file alias="images/lounge.png">images/lounge.png</file>
+        <file alias="images/hall.png">images/hall.png</file>
+        <file alias="images/private_room.png">images/private_room.png</file>
+        <file alias="images/computer.png">images/computer.png</file>
+        <file alias="images/cpu.png">images/cpu.png</file>
+        <file alias="images/gpu.png">images/gpu.png</file>
+        <file alias="images/memory.png">images/memory.png</file>
+        <file alias="images/member_card.png">images/member_card.png</file>
+    </qresource>
+</RCC>

@@ -67,6 +67,13 @@ void Server::onRead(QTcpSocket *s) {
     QJsonObject req;
     bool bad = false;
     while (Protocol::take(buf, req, bad)) {   // 处理粘包
+        if (req["cmd"].toString() == "status") {
+            Protocol::send(s, QJsonObject{{"ok", true}, {"data", QJsonObject{
+                {"ai_connected", m_ai.state() == QAbstractSocket::ConnectedState},
+                {"server_time", QDateTime::currentSecsSinceEpoch()}
+            }}, {"id", req["id"]}});
+            continue;
+        }
         if (req["cmd"].toString() == "ask_ai") {
             const QString question = req["question"].toString().trimmed();
             if (question.isEmpty()) {

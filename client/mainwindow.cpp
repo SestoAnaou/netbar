@@ -1,164 +1,65 @@
 #include "mainwindow.h"
+#include "floorplanwidget.h"
+#include "machinecard.h"
 #include "protocol.h"
 #include <QDateTime>
-#include <QStatusBar>
+#include <QDir>
+#include <QFile>
+#include <QSet>
+#include <QStringConverter>
+#include <QTextStream>
 #include <QTimer>
 #include <QtWidgets>
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
+    applyStyle();
     buildUi();
 
     connect(&m_socket, &QTcpSocket::readyRead, this, &MainWindow::onReadyRead);
     connect(&m_socket, &QTcpSocket::connected, this, &MainWindow::onConnected);
     connect(&m_socket, &QTcpSocket::disconnected, this, &MainWindow::onDisconnected);
-    connect(&m_socket, &QTcpSocket::errorOccurred, this, [this] {
-        m_connectionLabel->setText(QStringLiteral("连接异常：%1").arg(m_socket.errorString()));
-    });
 
     m_refreshTimer = new QTimer(this);
     m_refreshTimer->setInterval(5000);
-    connect(m_refreshTimer, &QTimer::timeout, this, &MainWindow::refreshMachines);
-    connectToServer();
-}
-
-void MainWindow::buildUi() {
-    auto *central = new QWidget(this);
-    auto *layout = new QVBoxLayout(central);
-    m_connectionLabel = new QLabel(QStringLiteral("正在连接服务端……"), central);
-    layout->addWidget(m_connectionLabel);
-
-    auto *tabs = new QTabWidget(central);
-    layout->addWidget(tabs, 1);
-    setCentralWidget(central);
-    setWindowTitle(QStringLiteral("NetBar 网吧计时计费系统"));
-
-    // 机位状态、上机登记和下机结算
-    auto *machinePage = new QWidget(tabs);
-    auto *machineLayout = new QVBoxLayout(machinePage);
-    auto *machineActions = new QHBoxLayout;
-    auto *refreshButton = new QPushButton(QStringLiteral("刷新"), machinePage);
-    m_startButton = new QPushButton(QStringLiteral("上机登记"), machinePage);
-    m_stopButton = new QPushButton(QStringLiteral("下机结算"), machinePage);
-    machineActions->addWidget(refreshButton);
-    machineActions->addWidget(m_startButton);
-    machineActions->addWidget(m_stopButton);
-    machineActions->addStretch();
-    machineLayout->addLayout(machineActions);
-
-    m_machineTable = new QTableWidget(machinePage);
-    m_machineTable->setColumnCount(8);
-    m_machineTable->setHorizontalHeaderLabels({QStringLiteral("机位"), QStringLiteral("状态"),
-        QStringLiteral("单价(元/单元)"), QStringLiteral("用户"), QStringLiteral("开始时间"),
-        QStringLiteral("已用时长"), QStringLiteral("当前费用(元)"), QStringLiteral("记录号")});
-    m_machineTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_machineTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_machineTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_machineTable->setAlternatingRowColors(true);
-    m_machineTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    machineLayout->addWidget(m_machineTable);
-    tabs->addTab(machinePage, QStringLiteral("机位与结算"));
-
-    connect(refreshButton, &QPushButton::clicked, this, [this] {
+    connect(m_refreshTimer, &QTimer::timeout, this, [this] {
+        refreshStatus();
         refreshMembers();
         refreshMachines();
     });
-    connect(m_startButton, &QPushButton::clicked, this, &MainWindow::startSession);
-    connect(m_stopButton, &QPushButton::clicked, this, &MainWindow::stopSession);
-    connect(m_machineTable, &QTableWidget::itemSelectionChanged, this, &MainWindow::updateActionButtons);
-    updateActionButtons();
-
-    // 会员开户和充值
-    auto *memberPage = new QWidget(tabs);
-    auto *memberLayout = new QVBoxLayout(memberPage);
-    auto *memberActions = new QHBoxLayout;
-    auto *addButton = new QPushButton(QStringLiteral("新增会员"), memberPage);
-    m_rechargeButton = new QPushButton(QStringLiteral("充值"), memberPage);
-    auto *refreshMembersButton = new QPushButton(QStringLiteral("刷新"), memberPage);
-    memberActions->addWidget(addButton);
-    memberActions->addWidget(m_rechargeButton);
-    memberActions->addWidget(refreshMembersButton);
-    memberActions->addStretch();
-    memberLayout->addLayout(memberActions);
-
-    m_memberTable = new QTableWidget(memberPage);
-    m_memberTable->setColumnCount(3);
-    m_memberTable->setHorizontalHeaderLabels({QStringLiteral("会员号"), QStringLiteral("姓名"), QStringLiteral("余额(元)")});
-    m_memberTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_memberTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_memberTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_memberTable->setAlternatingRowColors(true);
-    m_memberTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    memberLayout->addWidget(m_memberTable);
-    tabs->addTab(memberPage, QStringLiteral("会员管理"));
-
-    connect(addButton, &QPushButton::clicked, this, &MainWindow::addMember);
-    connect(m_rechargeButton, &QPushButton::clicked, this, &MainWindow::rechargeMember);
-    connect(refreshMembersButton, &QPushButton::clicked, this, &MainWindow::refreshMembers);
-    connect(m_memberTable, &QTableWidget::itemSelectionChanged, this, [this] {
-        m_rechargeButton->setEnabled(!selectedMember().isEmpty());
-    });
-    m_rechargeButton->setEnabled(false);
-
-    // 营业报表：日、月、机位三个聚合维度
-    auto *reportPage = new QWidget(tabs);
-    auto *reportLayout = new QVBoxLayout(reportPage);
-    auto *reportActions = new QHBoxLayout;
-    m_fromDate = new QDateEdit(QDate::currentDate().addDays(-30), reportPage);
-    m_toDate = new QDateEdit(QDate::currentDate(), reportPage);
-    for (auto *edit : {m_fromDate, m_toDate}) {
-        edit->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
-        edit->setCalendarPopup(true);
-    }
-    auto *queryButton = new QPushButton(QStringLiteral("查询报表"), reportPage);
-    reportActions->addWidget(new QLabel(QStringLiteral("开始日期"), reportPage));
-    reportActions->addWidget(m_fromDate);
-    reportActions->addWidget(new QLabel(QStringLiteral("结束日期"), reportPage));
-    reportActions->addWidget(m_toDate);
-    reportActions->addWidget(queryButton);
-    reportActions->addStretch();
-    reportLayout->addLayout(reportActions);
-
-    m_reportTable = new QTableWidget(reportPage);
-    m_reportTable->setColumnCount(5);
-    m_reportTable->setHorizontalHeaderLabels({QStringLiteral("统计维度"), QStringLiteral("项目"),
-        QStringLiteral("订单数"), QStringLiteral("收入(元)"), QStringLiteral("上机时长")});
-    m_reportTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_reportTable->setAlternatingRowColors(true);
-    m_reportTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    reportLayout->addWidget(m_reportTable);
-    tabs->addTab(reportPage, QStringLiteral("营业报表"));
-    connect(queryButton, &QPushButton::clicked, this, &MainWindow::refreshReport);
-
-    // AI 只接收问题和报表，不直接访问数据库
-    auto *aiPage = new QWidget(tabs);
-    auto *aiLayout = new QVBoxLayout(aiPage);
-    aiLayout->addWidget(new QLabel(QStringLiteral("结合左侧所选日期范围的营业报表提问："), aiPage));
-    m_question = new QTextEdit(aiPage);
-    m_question->setPlaceholderText(QStringLiteral("例如：总结近期营业情况，并给出提升收入的建议。"));
-    m_question->setMaximumHeight(130);
-    aiLayout->addWidget(m_question);
-    m_aiButton = new QPushButton(QStringLiteral("发送给 AI"), aiPage);
-    aiLayout->addWidget(m_aiButton, 0, Qt::AlignLeft);
-    m_answer = new QTextBrowser(aiPage);
-    m_answer->setPlaceholderText(QStringLiteral("AI 回答将显示在这里。首次使用请先在 AI 端配置 API 地址、密钥和模型。"));
-    aiLayout->addWidget(m_answer, 1);
-    tabs->addTab(aiPage, QStringLiteral("AI 助手"));
-    connect(m_aiButton, &QPushButton::clicked, this, &MainWindow::askAi);
+    m_clockTimer = new QTimer(this);
+    m_clockTimer->setInterval(1000);
+    connect(m_clockTimer, &QTimer::timeout, this, &MainWindow::updateElapsedTimes);
+    m_clockTimer->start();
+    m_dashboardTimer = new QTimer(this);
+    m_dashboardTimer->setInterval(30000);
+    connect(m_dashboardTimer, &QTimer::timeout, this, &MainWindow::refreshDashboard);
+    m_noticeTimer = new QTimer(this);
+    m_noticeTimer->setSingleShot(true);
+    connect(m_noticeTimer, &QTimer::timeout, m_noticeLabel, &QLabel::hide);
+    connectToServer();
 }
 
 void MainWindow::connectToServer() {
     if (m_socket.state() == QAbstractSocket::UnconnectedState) {
-        m_connectionLabel->setText(QStringLiteral("正在连接服务端……"));
+        m_connectionLabel->setText(QStringLiteral("● 服务端连接中"));
+        m_connectionLabel->setProperty("state", "connecting");
         m_socket.connectToHost(QHostAddress::LocalHost, 9000);
     }
 }
 
 void MainWindow::onConnected() {
     m_buffer.clear();
-    m_connectionLabel->setText(QStringLiteral("已连接服务端：本机 9000 端口"));
+    m_connectionLabel->setText(QStringLiteral("● 服务端已连接"));
+    m_connectionLabel->setProperty("state", "online");
+    m_connectionLabel->style()->unpolish(m_connectionLabel);
+    m_connectionLabel->style()->polish(m_connectionLabel);
+    m_staleLabel->hide();
     m_refreshTimer->start();
+    m_dashboardTimer->start();
+    refreshStatus();
     refreshMembers();
     refreshMachines();
+    refreshDashboard();
     refreshReport();
 }
 
@@ -166,20 +67,41 @@ void MainWindow::onDisconnected() {
     m_buffer.clear();
     m_pending.clear();
     m_refreshTimer->stop();
-    m_aiButton->setEnabled(true);
-    m_connectionLabel->setText(QStringLiteral("服务端未连接，2 秒后重试"));
+    m_dashboardTimer->stop();
+    m_connectionLabel->setText(QStringLiteral("● 服务端未连接，正在重试"));
+    m_connectionLabel->setProperty("state", "offline");
+    m_connectionLabel->style()->unpolish(m_connectionLabel);
+    m_connectionLabel->style()->polish(m_connectionLabel);
+    m_aiConnectionLabel->setText(QStringLiteral("● AI 状态未知"));
+    m_aiConnectionLabel->setProperty("state", "offline");
+    m_aiStatusLabel->setText(QStringLiteral("服务端断开，AI 状态未知"));
+    m_staleLabel->show();
+    if (m_aiRequestActive) {
+        for (int i = m_chatMessages.size() - 1; i >= 0; --i) {
+            if (m_chatMessages[i]["state"].toString() == QStringLiteral("loading")) {
+                m_chatMessages[i]["content"] = QStringLiteral("连接中断，请在服务端恢复后重试。");
+                m_chatMessages[i]["state"] = QStringLiteral("error");
+                break;
+            }
+        }
+        m_aiRequestActive = false;
+        m_aiButton->setEnabled(true);
+        m_retryButton->setEnabled(true);
+        renderChat();
+    }
     QTimer::singleShot(2000, this, &MainWindow::connectToServer);
 }
 
-void MainWindow::send(QJsonObject req, Callback callback) {
+bool MainWindow::send(QJsonObject req, Callback callback) {
     if (m_socket.state() != QAbstractSocket::ConnectedState) {
-        statusBar()->showMessage(QStringLiteral("请先启动服务端"), 4000);
-        return;
+        notify(QStringLiteral("服务端未连接，请稍后重试"), QStringLiteral("warning"));
+        return false;
     }
     const QString id = QString::number(m_nextId++);
     req["id"] = id;
     if (callback) m_pending[id] = std::move(callback);
     Protocol::send(&m_socket, req);
+    return true;
 }
 
 void MainWindow::onReadyRead() {
@@ -191,15 +113,17 @@ void MainWindow::onReadyRead() {
         if (id.isEmpty()) {
             const QString event = response["event"].toString();
             if (event == QStringLiteral("low_balance")) {
-                statusBar()->showMessage(QStringLiteral("记录 %1：余额不足，即将自动下机")
-                    .arg(response["session_id"].toInt()), 8000);
-            } else if (event == QStringLiteral("auto_stop")) {
-                statusBar()->showMessage(QStringLiteral("记录 %1 已自动下机，费用 %2 元")
-                    .arg(response["session_id"].toInt()).arg(money(response["fee"].toInteger())), 10000);
-            }
-            if (!event.isEmpty()) {
+                notify(QStringLiteral("记录 %1 余额不足，系统将在当前计费单元结束后自动下机")
+                    .arg(response["session_id"].toInt()), QStringLiteral("warning"));
                 refreshMembers();
                 refreshMachines();
+            } else if (event == QStringLiteral("auto_stop")) {
+                notify(QStringLiteral("记录 %1 已自动下机，结算费用 %2 元")
+                    .arg(response["session_id"].toInt()).arg(money(response["fee"].toInteger())), QStringLiteral("success"));
+                refreshMembers();
+                refreshMachines();
+                refreshDashboard();
+                refreshReport();
             }
             continue;
         }
@@ -212,89 +136,221 @@ void MainWindow::onReadyRead() {
     if (bad) m_socket.abort();
 }
 
+void MainWindow::refreshStatus() {
+    send({{"cmd", "status"}}, [this](const QJsonObject &response) {
+        if (!response["ok"].toBool()) return;
+        const bool connected = response["data"].toObject()["ai_connected"].toBool();
+        m_aiConnectionLabel->setText(connected ? QStringLiteral("● AI 端已连接") : QStringLiteral("● AI 端未连接"));
+        m_aiConnectionLabel->setProperty("state", connected ? "online" : "offline");
+        m_aiConnectionLabel->style()->unpolish(m_aiConnectionLabel);
+        m_aiConnectionLabel->style()->polish(m_aiConnectionLabel);
+        m_aiStatusLabel->setText(connected ? QStringLiteral("AI 端已连接，可发送问题")
+            : QStringLiteral("AI 端未连接，基础计费功能不受影响"));
+    });
+}
+
+void MainWindow::notify(const QString &message, const QString &kind) {
+    m_noticeLabel->setText(message);
+    m_noticeLabel->setProperty("kind", kind);
+    m_noticeLabel->style()->unpolish(m_noticeLabel);
+    m_noticeLabel->style()->polish(m_noticeLabel);
+    m_noticeLabel->show();
+    if (m_noticeTimer) m_noticeTimer->start(6500);
+}
+
 void MainWindow::showError(const QJsonObject &response) {
-    QMessageBox::warning(this, QStringLiteral("操作失败"), response["error"].toString(QStringLiteral("未知错误")));
+    notify(response["error"].toString(QStringLiteral("操作失败，请稍后重试")), QStringLiteral("error"));
+}
+
+void MainWindow::refreshDashboard() {
+    const qint64 from = QDateTime(QDate::currentDate(), QTime(0, 0)).toSecsSinceEpoch();
+    const qint64 to = QDateTime(QDate::currentDate(), QTime(23, 59, 59)).toSecsSinceEpoch();
+    send({{"cmd", "report"}, {"from", from}, {"to", to}}, [this](const QJsonObject &response) {
+        if (!response["ok"].toBool()) { showError(response); return; }
+        updateDashboard(response["data"].toObject());
+    });
 }
 
 void MainWindow::refreshMachines() {
     send({{"cmd", "machines"}}, [this](const QJsonObject &response) {
         if (!response["ok"].toBool()) { showError(response); return; }
-        updateMachineTable(response["data"].toArray());
+        m_machines = response["data"].toArray();
+        if (m_selectedMachineId == 0 && !m_machines.isEmpty())
+            m_selectedMachineId = m_machines.first().toObject()["id"].toInt();
+        updateMachineCards();
+        updateDashboardStats();
     });
 }
 
 void MainWindow::refreshMembers() {
     send({{"cmd", "members"}}, [this](const QJsonObject &response) {
         if (!response["ok"].toBool()) { showError(response); return; }
-        updateMemberTable(response["data"].toArray());
+        m_members = response["data"].toArray();
+        updateMemberTable();
+        updateMemberCombo();
+        updateMachineCards();
+        updateDashboardStats();
     });
 }
 
-void MainWindow::updateMachineTable(const QJsonArray &machines) {
-    const int selectedId = selectedMachine()["id"].toInt();
-    m_machines = machines;
-    m_machineTable->setRowCount(machines.size());
-    const qint64 now = QDateTime::currentSecsSinceEpoch();
-    for (int row = 0; row < machines.size(); ++row) {
-        const QJsonObject machine = machines[row].toObject();
-        const bool active = machine["session_id"].isDouble();
-        const int memberId = machine["member_id"].toInt();
-        QString userName = active ? QStringLiteral("散客") : QStringLiteral("—");
-        for (const auto &value : m_members) {
-            const QJsonObject member = value.toObject();
-            if (member["id"].toInt() == memberId && memberId > 0) {
-                userName = member["name"].toString();
+void MainWindow::refreshReport() {
+    if (m_fromDate->date() > m_toDate->date()) {
+        notify(QStringLiteral("开始日期不能晚于结束日期"), QStringLiteral("warning"));
+        return;
+    }
+    const qint64 from = QDateTime(m_fromDate->date(), QTime(0, 0)).toSecsSinceEpoch();
+    const qint64 to = QDateTime(m_toDate->date(), QTime(23, 59, 59)).toSecsSinceEpoch();
+    send({{"cmd", "report"}, {"from", from}, {"to", to}}, [this](const QJsonObject &response) {
+        if (!response["ok"].toBool()) { showError(response); return; }
+        m_report = response["data"].toObject();
+        updateReport();
+    });
+}
+
+void MainWindow::updateDashboard(const QJsonObject &report) {
+    m_dashboardReport = report;
+    updateLineChart(m_dashboardTrendChart, report["daily"].toArray(), QStringLiteral("今日收入趋势"));
+    updateMachineChart(m_dashboardMachineChart, report["machines"].toArray(), QStringLiteral("今日机位收入排行"));
+    updateDashboardStats();
+    m_dashboardUpdated->setText(QStringLiteral("更新于 %1").arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))));
+}
+
+void MainWindow::updateDashboardStats() {
+    qint64 income = 0;
+    qint64 seconds = 0;
+    const QString today = QDate::currentDate().toString(QStringLiteral("yyyy-MM-dd"));
+    for (const auto &value : m_dashboardReport["daily"].toArray()) {
+        const QJsonObject row = value.toObject();
+        if (row["day"].toString() == today) {
+            income = row["income"].toInteger();
+            seconds = row["seconds"].toInteger();
+            break;
+        }
+    }
+    int active = 0;
+    int warnings = 0;
+    for (const auto &value : m_machines) {
+        const QJsonObject machine = value.toObject();
+        if (machine["session_id"].isDouble()) ++active;
+        if (isLowBalance(machine)) ++warnings;
+    }
+    m_todayIncomeValue->setText(QStringLiteral("¥ %1").arg(money(income)));
+    m_todayDurationValue->setText(duration(seconds));
+    m_onlineValue->setText(QStringLiteral("%1 人").arg(active));
+    const double utilization = m_machines.isEmpty() ? 0.0 : active * 100.0 / m_machines.size();
+    m_utilizationValue->setText(QStringLiteral("%1%").arg(utilization, 0, 'f', 0));
+    m_warningValue->setText(QStringLiteral("%1 个").arg(warnings));
+}
+
+void MainWindow::updateMachineCards() {
+    QSet<int> validIds;
+    for (int row = 0; row < m_machines.size(); ++row) {
+        const QJsonObject machine = m_machines[row].toObject();
+        const int id = machine["id"].toInt();
+        validIds.insert(id);
+        MachineCard *card = m_machineCards.value(id, nullptr);
+        if (!card) {
+            card = new MachineCard();
+            m_machineCards[id] = card;
+            connect(card, &MachineCard::clicked, this, &MainWindow::selectMachine);
+        }
+        m_floorPlan->addMachineCard(id, card);
+        card->setData(machine, machineUserName(machine), isLowBalance(machine));
+        card->setSelected(id == m_selectedMachineId);
+    }
+    for (auto it = m_machineCards.begin(); it != m_machineCards.end();) {
+        if (!validIds.contains(it.key())) {
+            m_floorPlan->removeMachineCard(it.key());
+            it = m_machineCards.erase(it);
+        } else ++it;
+    }
+    updateMachinePanel();
+}
+
+void MainWindow::updateElapsedTimes() {
+    for (const auto &value : m_machines) {
+        const QJsonObject machine = value.toObject();
+        if (MachineCard *card = m_machineCards.value(machine["id"].toInt(), nullptr))
+            card->setData(machine, machineUserName(machine), isLowBalance(machine));
+    }
+    updateMachinePanel();
+}
+
+void MainWindow::updateMemberTable() {
+    int selectedId = 0;
+    if (m_memberTable->currentRow() >= 0 && m_memberTable->item(m_memberTable->currentRow(), 0))
+        selectedId = m_memberTable->item(m_memberTable->currentRow(), 0)->data(Qt::UserRole).toInt();
+    m_memberTable->blockSignals(true);
+    m_memberTable->setRowCount(m_members.size());
+    for (int row = 0; row < m_members.size(); ++row) {
+        const QJsonObject member = m_members[row].toObject();
+        bool active = false;
+        bool warning = false;
+        for (const auto &value : m_machines) {
+            const QJsonObject machine = value.toObject();
+            if (machine["session_id"].isDouble() && machine["member_id"].toInt() == member["id"].toInt()) {
+                active = true;
+                warning = isLowBalance(machine);
                 break;
             }
         }
-        const QStringList values = {
-            QStringLiteral("%1 号机").arg(machine["id"].toInt()),
-            active ? QStringLiteral("使用中") : QStringLiteral("空闲"),
-            money(machine["unit_price"].toInteger()), userName,
-            active ? dateTime(machine["start_time"].toInteger()) : QStringLiteral("—"),
-            active ? duration(now - machine["start_time"].toInteger()) : QStringLiteral("—"),
-            active ? money(machine["fee"].toInteger()) : QStringLiteral("—"),
-            active ? QString::number(machine["session_id"].toInt()) : QStringLiteral("—")
-        };
-        for (int column = 0; column < values.size(); ++column) {
-            auto *item = new QTableWidgetItem(values[column]);
-            if (column == 0) item->setData(Qt::UserRole, machine["id"].toInt());
-            if (column == 1) item->setForeground(active ? QColor(190, 60, 45) : QColor(35, 135, 75));
-            m_machineTable->setItem(row, column, item);
-        }
-        if (machine["id"].toInt() == selectedId) m_machineTable->selectRow(row);
-    }
-    if (m_machineTable->currentRow() < 0 && machines.size() > 0) m_machineTable->selectRow(0);
-    updateActionButtons();
-}
-
-void MainWindow::updateMemberTable(const QJsonArray &members) {
-    const int selectedId = selectedMember()["id"].toInt();
-    m_members = members;
-    m_memberTable->setRowCount(members.size());
-    for (int row = 0; row < members.size(); ++row) {
-        const QJsonObject member = members[row].toObject();
-        const QStringList values = {QString::number(member["id"].toInt()), member["name"].toString(),
-                                    money(member["balance"].toInteger())};
+        const QStringList values{QString::number(member["id"].toInt()), member["name"].toString(),
+            money(member["balance"].toInteger()), warning ? QStringLiteral("余额预警") : active ? QStringLiteral("上机中") : QStringLiteral("空闲")};
         for (int column = 0; column < values.size(); ++column) {
             auto *item = new QTableWidgetItem(values[column]);
             if (column == 0) item->setData(Qt::UserRole, member["id"].toInt());
+            if (warning && (column == 2 || column == 3)) item->setForeground(QColor(QStringLiteral("#B57616")));
             m_memberTable->setItem(row, column, item);
         }
         if (member["id"].toInt() == selectedId) m_memberTable->selectRow(row);
     }
-    m_rechargeButton->setEnabled(!selectedMember().isEmpty());
-    updateMachineTable(m_machines);
+    m_memberTable->blockSignals(false);
+    const QJsonObject member = selectedMember();
+    m_selectedMemberLabel->setText(member.isEmpty() ? QStringLiteral("请先在表格中选择会员")
+        : QStringLiteral("已选择：%1（余额 %2 元）").arg(member["name"].toString(), money(member["balance"].toInteger())));
+    m_rechargeButton->setEnabled(!member.isEmpty());
+    const QString filter = m_memberTableSearch->text();
+    bool hasVisibleMember = false;
+    for (int row = 0; row < m_memberTable->rowCount(); ++row) {
+        const QString value = m_memberTable->item(row, 0)->text() + m_memberTable->item(row, 1)->text();
+        const bool matches = value.contains(filter, Qt::CaseInsensitive);
+        m_memberTable->setRowHidden(row, !matches);
+        hasVisibleMember = hasVisibleMember || matches;
+    }
+    m_memberTable->setVisible(hasVisibleMember);
+    m_memberEmptyState->setVisible(!hasVisibleMember);
+}
+
+void MainWindow::updateReport() {
+    m_reportTable->setRowCount(0);
+    auto append = [this](const QString &dimension, const QJsonArray &rows, const QString &nameKey) {
+        for (const auto &value : rows) {
+            const QJsonObject row = value.toObject();
+            const int index = m_reportTable->rowCount();
+            m_reportTable->insertRow(index);
+            QString name = row[nameKey].toString();
+            if (nameKey == QStringLiteral("machine_id")) name = QStringLiteral("%1 号机").arg(row[nameKey].toInt());
+            const QStringList values{dimension, name, QString::number(row["orders"].toInt()),
+                money(row["income"].toInteger()), duration(row["seconds"].toInteger())};
+            for (int column = 0; column < values.size(); ++column)
+                m_reportTable->setItem(index, column, new QTableWidgetItem(values[column]));
+        }
+    };
+    append(QStringLiteral("按日"), m_report["daily"].toArray(), QStringLiteral("day"));
+    append(QStringLiteral("按月"), m_report["monthly"].toArray(), QStringLiteral("month"));
+    append(QStringLiteral("按机位"), m_report["machines"].toArray(), QStringLiteral("machine_id"));
+    const bool empty = m_reportTable->rowCount() == 0;
+    m_reportEmpty->setVisible(empty);
+    m_reportTable->setVisible(!empty);
+    m_exportButton->setEnabled(!empty);
+    updateLineChart(m_reportTrendChart, m_report["daily"].toArray(), QStringLiteral("收入趋势"));
+    updatePaymentChart(m_reportPaymentChart, m_report["payments"].toArray(), QStringLiteral("支付方式占比"));
 }
 
 QJsonObject MainWindow::selectedMachine() const {
-    if (!m_machineTable || m_machineTable->currentRow() < 0) return {};
-    QTableWidgetItem *item = m_machineTable->item(m_machineTable->currentRow(), 0);
-    if (!item) return {};
-    const int id = item->data(Qt::UserRole).toInt();
     for (const auto &value : m_machines) {
         const QJsonObject machine = value.toObject();
-        if (machine["id"].toInt() == id) return machine;
+        if (machine["id"].toInt() == m_selectedMachineId) return machine;
     }
     return {};
 }
@@ -302,8 +358,10 @@ QJsonObject MainWindow::selectedMachine() const {
 QJsonObject MainWindow::selectedMember() const {
     if (!m_memberTable || m_memberTable->currentRow() < 0) return {};
     QTableWidgetItem *item = m_memberTable->item(m_memberTable->currentRow(), 0);
-    if (!item) return {};
-    const int id = item->data(Qt::UserRole).toInt();
+    return item ? memberById(item->data(Qt::UserRole).toInt()) : QJsonObject{};
+}
+
+QJsonObject MainWindow::memberById(int id) const {
     for (const auto &value : m_members) {
         const QJsonObject member = value.toObject();
         if (member["id"].toInt() == id) return member;
@@ -311,143 +369,270 @@ QJsonObject MainWindow::selectedMember() const {
     return {};
 }
 
-void MainWindow::updateActionButtons() {
+QString MainWindow::machineUserName(const QJsonObject &machine) const {
+    if (!machine["session_id"].isDouble()) return QStringLiteral("—");
+    const int memberId = machine["member_id"].toInt();
+    if (memberId == 0) return QStringLiteral("散客");
+    const QJsonObject member = memberById(memberId);
+    return member.isEmpty() ? QStringLiteral("会员 %1").arg(memberId) : member["name"].toString();
+}
+
+bool MainWindow::isLowBalance(const QJsonObject &machine) const {
+    if (!machine["session_id"].isDouble() || machine["member_id"].toInt() == 0) return false;
+    const QJsonObject member = memberById(machine["member_id"].toInt());
+    return !member.isEmpty() && member["balance"].toInteger() < machine["fee"].toInteger() + machine["unit_price"].toInteger();
+}
+
+void MainWindow::selectMachine(int machineId) {
+    m_selectedMachineId = machineId;
+    for (auto it = m_machineCards.begin(); it != m_machineCards.end(); ++it)
+        it.value()->setSelected(it.key() == machineId);
+    updateMemberCombo();
+    updateMachinePanel();
+}
+
+void MainWindow::updateMemberCombo() {
+    if (!m_userCombo) return;
+    const QJsonObject machine = selectedMachine();
+    const int activeMember = machine["member_id"].toInt();
+    int desired = activeMember > 0 ? activeMember : m_userCombo->currentData().toInt();
+    const QString filter = m_memberSearch->text().trimmed();
+    m_userCombo->blockSignals(true);
+    m_userCombo->clear();
+    m_userCombo->addItem(QStringLiteral("散客（现金或扫码结算）"), 0);
+    int desiredIndex = 0;
+    for (const auto &value : m_members) {
+        const QJsonObject member = value.toObject();
+        const QString id = QString::number(member["id"].toInt());
+        const QString name = member["name"].toString();
+        if (activeMember <= 0 && !filter.isEmpty() && !name.contains(filter, Qt::CaseInsensitive)
+            && !id.contains(filter)) continue;
+        const int index = m_userCombo->count();
+        m_userCombo->addItem(QStringLiteral("%1 · %2 号 · 余额 %3 元").arg(name, id, money(member["balance"].toInteger())),
+            member["id"].toInt());
+        if (member["id"].toInt() == desired) desiredIndex = index;
+    }
+    m_userCombo->setCurrentIndex(desiredIndex);
+    m_userCombo->blockSignals(false);
+    updateMachinePanel();
+}
+
+void MainWindow::updateMachinePanel() {
+    if (!m_machineTitle) return;
     const QJsonObject machine = selectedMachine();
     const bool selected = !machine.isEmpty();
     const bool active = machine["session_id"].isDouble();
+    const bool warning = isLowBalance(machine);
+    const int memberId = active ? machine["member_id"].toInt() : m_userCombo->currentData().toInt();
+    m_machineTitle->setText(selected ? QStringLiteral("%1 号机").arg(machine["id"].toInt()) : QStringLiteral("请选择机位"));
+    m_machineStatus->setText(!selected ? QStringLiteral("—") : warning ? QStringLiteral("余额不足")
+        : active ? QStringLiteral("计费中") : QStringLiteral("空闲"));
+    m_machineStatus->setProperty("status", warning ? "warning" : active ? "active" : "idle");
+    m_machineStatus->style()->unpolish(m_machineStatus);
+    m_machineStatus->style()->polish(m_machineStatus);
+    m_machineArea->setText(selected ? machine["area"].toString() : QStringLiteral("—"));
+    QString areaImagePath;
+    if (selected) {
+        const QString area = machine["area"].toString();
+        if (area == QStringLiteral("大厅·标准区")) areaImagePath = QStringLiteral(":/netbar/images/standard_hall.jpg");
+        else if (area == QStringLiteral("大厅·电竞区")) areaImagePath = QStringLiteral(":/netbar/images/esports_hall.jpg");
+        else if (area == QStringLiteral("包间 A") || area == QStringLiteral("包间A"))
+            areaImagePath = QStringLiteral(":/netbar/images/private_a.jpg");
+        else if (area == QStringLiteral("包间 B") || area == QStringLiteral("包间B"))
+            areaImagePath = QStringLiteral(":/netbar/images/private_b.jpg");
+    }
+    QPixmap areaImage(areaImagePath);
+    if (!areaImage.isNull()) {
+        const QPixmap scaled = areaImage.scaled(600, 192, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+        areaImage = scaled.copy((scaled.width() - 600) / 2, (scaled.height() - 192) / 2, 600, 192);
+    }
+    m_machineAreaImage->setPixmap(areaImage);
+    m_machineAreaImage->setVisible(!areaImage.isNull());
+    m_machineConfig->setText(selected ? QStringLiteral(
+        "<table cellspacing='0' cellpadding='1'>"
+        "<tr><td><img src=':/netbar/images/cpu.png' width='18' height='18'></td><td>%1</td></tr>"
+        "<tr><td><img src=':/netbar/images/gpu.png' width='18' height='18'></td><td>%2</td></tr>"
+        "<tr><td><img src=':/netbar/images/memory.png' width='18' height='18'></td><td>%3 内存</td></tr></table>")
+        .arg(machine["cpu"].toString().toHtmlEscaped(), machine["gpu"].toString().toHtmlEscaped(),
+             machine["memory"].toString().toHtmlEscaped()) : QStringLiteral("—"));
+    m_machineRate->setText(selected ? QStringLiteral("%1 元/单元").arg(money(machine["unit_price"].toInteger())) : QStringLiteral("—"));
+    m_machineUser->setText(active ? machineUserName(machine) : selected ? m_userCombo->currentText() : QStringLiteral("—"));
+    m_machineStart->setText(active ? dateTime(machine["start_time"].toInteger()) : QStringLiteral("—"));
+    m_machineDuration->setText(active ? duration(QDateTime::currentSecsSinceEpoch() - machine["start_time"].toInteger()) : QStringLiteral("—"));
+    m_machineFee->setText(selected ? QStringLiteral("%1 元").arg(money(machine["fee"].isUndefined()
+        ? machine["unit_price"].toInteger() : machine["fee"].toInteger())) : QStringLiteral("—"));
     m_startButton->setEnabled(selected && !active);
     m_stopButton->setEnabled(selected && active);
+    m_memberSearch->setEnabled(selected && !active);
+    m_userCombo->setEnabled(selected && !active);
+    m_paymentCombo->setEnabled(selected && memberId == 0);
+    m_machineRechargeButton->setEnabled(memberId > 0);
+    if (!selected) m_machineHint->setText(QStringLiteral("点击左侧机位卡片开始操作。"));
+    else if (active) m_machineHint->setText(QStringLiteral("记录号：%1。%2").arg(machine["session_id"].toInt())
+        .arg(memberId > 0 ? QStringLiteral("结算时从会员余额扣款。") : QStringLiteral("请在上方选择现金或扫码模拟支付。")));
+    else m_machineHint->setText(QStringLiteral("上机即收取第一个计费单元费用：%1 元，不足一个单元按一个单元计算。")
+        .arg(money(machine["unit_price"].toInteger())));
 }
 
 void MainWindow::startSession() {
     const QJsonObject machine = selectedMachine();
     if (machine.isEmpty() || machine["session_id"].isDouble()) return;
-
-    QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("上机登记 — %1 号机").arg(machine["id"].toInt()));
-    auto *layout = new QFormLayout(&dialog);
-    auto *users = new QComboBox(&dialog);
-    users->addItem(QStringLiteral("散客（下机时现金/扫码支付）"), 0);
-    for (const auto &value : m_members) {
-        const QJsonObject member = value.toObject();
-        users->addItem(QStringLiteral("%1（余额 %2 元）").arg(member["name"].toString(),
-            money(member["balance"].toInteger())), member["id"].toInt());
-    }
-    layout->addRow(QStringLiteral("用户"), users);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("开始计费"));
-    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
-    layout->addRow(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    if (dialog.exec() != QDialog::Accepted) return;
-
-    send({{"cmd", "start"}, {"machine_id", machine["id"].toInt()}, {"member_id", users->currentData().toInt()}},
-        [this](const QJsonObject &response) {
-            if (!response["ok"].toBool()) { showError(response); return; }
-            statusBar()->showMessage(QStringLiteral("上机成功，记录号：%1").arg(response["data"].toInt()), 5000);
+    const int memberId = m_userCombo->currentData().toInt();
+    m_startButton->setEnabled(false);
+    const bool sent = send({{"cmd", "start"}, {"machine_id", machine["id"].toInt()}, {"member_id", memberId}},
+        [this, machine](const QJsonObject &response) {
+            if (!response["ok"].toBool()) { showError(response); updateMachinePanel(); return; }
+            notify(QStringLiteral("%1 号机上机成功，记录号 %2").arg(machine["id"].toInt()).arg(response["data"].toInt()),
+                QStringLiteral("success"));
             refreshMembers();
             refreshMachines();
+            refreshDashboard();
         });
+    if (!sent) updateMachinePanel();
 }
 
 void MainWindow::stopSession() {
     const QJsonObject machine = selectedMachine();
     if (!machine["session_id"].isDouble()) return;
-    QString method = QStringLiteral("balance");
-    if (machine["member_id"].toInt() == 0) {
-        bool accepted = false;
-        const QString payment = QInputDialog::getItem(this, QStringLiteral("散客结算"),
-            QStringLiteral("请选择模拟支付方式"), {QStringLiteral("现金"), QStringLiteral("扫码")}, 0, false, &accepted);
-        if (!accepted) return;
-        method = payment == QStringLiteral("现金") ? QStringLiteral("cash") : QStringLiteral("qrcode");
-    }
-
-    send({{"cmd", "stop"}, {"session_id", machine["session_id"].toInt()}, {"method", method}},
-        [this](const QJsonObject &response) {
-            if (!response["ok"].toBool()) { showError(response); return; }
+    const QString method = machine["member_id"].toInt() > 0 ? QStringLiteral("balance") : m_paymentCombo->currentData().toString();
+    m_stopButton->setEnabled(false);
+    const bool sent = send({{"cmd", "stop"}, {"session_id", machine["session_id"].toInt()}, {"method", method}},
+        [this, machine](const QJsonObject &response) {
+            if (!response["ok"].toBool()) { showError(response); updateMachinePanel(); return; }
             const qint64 fee = response["data"].toObject()["fee"].toInteger();
-            QMessageBox::information(this, QStringLiteral("结算完成"), QStringLiteral("本次费用：%1 元").arg(money(fee)));
+            notify(QStringLiteral("%1 号机结算完成，费用 %2 元").arg(machine["id"].toInt()).arg(money(fee)),
+                QStringLiteral("success"));
             refreshMembers();
             refreshMachines();
+            refreshDashboard();
             refreshReport();
         });
+    if (!sent) updateMachinePanel();
 }
 
 void MainWindow::addMember() {
-    bool accepted = false;
-    const QString name = QInputDialog::getText(this, QStringLiteral("新增会员"), QStringLiteral("姓名"),
-        QLineEdit::Normal, {}, &accepted).trimmed();
-    if (!accepted || name.isEmpty()) return;
+    const QString name = m_newMemberName->text().trimmed();
+    if (name.isEmpty()) { notify(QStringLiteral("请输入新会员姓名"), QStringLiteral("warning")); return; }
     send({{"cmd", "add_member"}, {"name", name}}, [this](const QJsonObject &response) {
         if (!response["ok"].toBool()) { showError(response); return; }
+        m_newMemberName->clear();
+        notify(QStringLiteral("会员创建成功，会员号 %1").arg(response["data"].toInt()), QStringLiteral("success"));
         refreshMembers();
     });
 }
 
-void MainWindow::rechargeMember() {
+void MainWindow::rechargeSelectedMember() {
     const QJsonObject member = selectedMember();
-    if (member.isEmpty()) return;
-    bool accepted = false;
-    const double yuan = QInputDialog::getDouble(this, QStringLiteral("会员充值"),
-        QStringLiteral("%1 的充值金额（元）").arg(member["name"].toString()), 100.0, 0.01, 10000.0, 2, &accepted);
-    if (!accepted) return;
-    send({{"cmd", "recharge"}, {"member_id", member["id"].toInt()}, {"amount", qRound64(yuan * 100)}},
-        [this](const QJsonObject &response) {
-            if (!response["ok"].toBool()) { showError(response); return; }
-            refreshMembers();
-        });
+    rechargeMember(member["id"].toInt(), qRound64(m_memberRechargeAmount->value() * 100));
 }
 
-void MainWindow::refreshReport() {
-    const qint64 from = QDateTime(m_fromDate->date(), QTime(0, 0)).toSecsSinceEpoch();
-    const qint64 to = QDateTime(m_toDate->date(), QTime(23, 59, 59)).toSecsSinceEpoch();
-    send({{"cmd", "report"}, {"from", from}, {"to", to}}, [this](const QJsonObject &response) {
+void MainWindow::rechargeMember(int memberId, qint64 amount) {
+    if (memberId <= 0) { notify(QStringLiteral("请先选择需要充值的会员"), QStringLiteral("warning")); return; }
+    if (amount <= 0) { notify(QStringLiteral("充值金额必须大于零"), QStringLiteral("warning")); return; }
+    send({{"cmd", "recharge"}, {"member_id", memberId}, {"amount", amount}}, [this, amount](const QJsonObject &response) {
         if (!response["ok"].toBool()) { showError(response); return; }
-        updateReportTable(response["data"].toObject());
+        notify(QStringLiteral("充值成功，到账 %1 元").arg(money(amount)), QStringLiteral("success"));
+        refreshMembers();
     });
 }
 
-void MainWindow::updateReportTable(const QJsonObject &report) {
-    m_reportTable->setRowCount(0);
-    auto append = [this](const QString &dimension, const QJsonArray &rows, const QString &nameKey, bool hasDuration) {
-        for (const auto &value : rows) {
-            const QJsonObject row = value.toObject();
-            const int index = m_reportTable->rowCount();
-            m_reportTable->insertRow(index);
-            QString name = row[nameKey].toString();
-            if (nameKey == QStringLiteral("machine_id")) name = QStringLiteral("%1 号机").arg(row[nameKey].toInt());
-            const QStringList values = {dimension, name, QString::number(row["orders"].toInt()),
-                money(row["income"].toInteger()), hasDuration ? duration(row["seconds"].toInteger()) : QStringLiteral("—")};
-            for (int column = 0; column < values.size(); ++column)
-                m_reportTable->setItem(index, column, new QTableWidgetItem(values[column]));
-        }
+void MainWindow::exportReport() {
+    if (m_reportTable->rowCount() == 0) { notify(QStringLiteral("当前没有可导出的报表数据"), QStringLiteral("warning")); return; }
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出营业报表"),
+        QDir::homePath() + QStringLiteral("/NetBar营业报表.csv"), QStringLiteral("CSV 文件 (*.csv)"));
+    if (path.isEmpty()) return;
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        notify(QStringLiteral("无法写入文件：%1").arg(file.errorString()), QStringLiteral("error"));
+        return;
+    }
+    QTextStream stream(&file);
+    stream.setEncoding(QStringConverter::Utf8);
+    stream << QChar(0xFEFF);
+    auto escape = [](QString value) {
+        value.replace("\"", "\"\"");
+        return QStringLiteral("\"%1\"").arg(value);
     };
-    append(QStringLiteral("按日"), report["daily"].toArray(), QStringLiteral("day"), false);
-    append(QStringLiteral("按月"), report["monthly"].toArray(), QStringLiteral("month"), false);
-    append(QStringLiteral("按机位"), report["machines"].toArray(), QStringLiteral("machine_id"), true);
-    if (m_reportTable->rowCount() == 0) statusBar()->showMessage(QStringLiteral("所选日期范围内暂无已结算账单"), 5000);
+    QStringList headers;
+    for (int column = 0; column < m_reportTable->columnCount(); ++column)
+        headers << escape(m_reportTable->horizontalHeaderItem(column)->text());
+    stream << headers.join(',') << '\n';
+    for (int row = 0; row < m_reportTable->rowCount(); ++row) {
+        QStringList values;
+        for (int column = 0; column < m_reportTable->columnCount(); ++column)
+            values << escape(m_reportTable->item(row, column)->text());
+        stream << values.join(',') << '\n';
+    }
+    file.close();
+    notify(QStringLiteral("报表已导出为 CSV 文件"), QStringLiteral("success"));
 }
 
 void MainWindow::askAi() {
+    if (m_aiRequestActive) { notify(QStringLiteral("AI 正在回答，请稍候"), QStringLiteral("info")); return; }
     const QString question = m_question->toPlainText().trimmed();
-    if (question.isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("请输入问题"), 3000);
-        return;
-    }
+    if (question.isEmpty()) { notify(QStringLiteral("请输入要咨询的问题"), QStringLiteral("warning")); return; }
+    m_lastQuestion = question;
+    m_question->clear();
+    m_chatMessages.append(QJsonObject{{"role", "user"}, {"content", question}, {"state", "done"}});
+    m_chatMessages.append(QJsonObject{{"role", "assistant"}, {"content", QStringLiteral("正在结合营业报表分析，请稍候……")}, {"state", "loading"}});
+    m_aiRequestActive = true;
+    m_aiButton->setEnabled(false);
+    m_retryButton->setEnabled(false);
+    renderChat();
+
     const qint64 from = QDateTime(m_fromDate->date(), QTime(0, 0)).toSecsSinceEpoch();
     const qint64 to = QDateTime(m_toDate->date(), QTime(23, 59, 59)).toSecsSinceEpoch();
-    m_aiButton->setEnabled(false);
-    m_answer->setPlainText(QStringLiteral("正在请求 AI，请稍候……"));
-    send({{"cmd", "ask_ai"}, {"question", question}, {"from", from}, {"to", to}},
+    const bool sent = send({{"cmd", "ask_ai"}, {"question", question}, {"from", from}, {"to", to}},
         [this](const QJsonObject &response) {
+            m_aiRequestActive = false;
             m_aiButton->setEnabled(true);
-            if (!response["ok"].toBool()) {
-                m_answer->setPlainText(QStringLiteral("请求失败：%1").arg(response["error"].toString()));
-                return;
+            m_retryButton->setEnabled(!response["ok"].toBool());
+            for (int i = m_chatMessages.size() - 1; i >= 0; --i) {
+                if (m_chatMessages[i]["state"].toString() == QStringLiteral("loading")) {
+                    m_chatMessages[i]["content"] = response["ok"].toBool()
+                        ? response["data"].toObject()["answer"].toString()
+                        : QStringLiteral("请求失败：%1").arg(response["error"].toString());
+                    m_chatMessages[i]["state"] = response["ok"].toBool() ? QStringLiteral("done") : QStringLiteral("error");
+                    break;
+                }
             }
-            m_answer->setPlainText(response["data"].toObject()["answer"].toString());
+            renderChat();
+            refreshStatus();
         });
+    if (!sent) {
+        m_aiRequestActive = false;
+        m_aiButton->setEnabled(true);
+        m_retryButton->setEnabled(true);
+        m_chatMessages.last()["content"] = QStringLiteral("请求未发送：服务端未连接。");
+        m_chatMessages.last()["state"] = QStringLiteral("error");
+        renderChat();
+    }
+}
+
+void MainWindow::retryAi() {
+    if (m_lastQuestion.isEmpty()) return;
+    m_question->setPlainText(m_lastQuestion);
+    askAi();
+}
+
+void MainWindow::renderChat() {
+    QString html = QStringLiteral("<html><body style='font-family:sans-serif;font-size:14px;color:#263248;'>");
+    for (const QJsonObject &message : m_chatMessages) {
+        const bool user = message["role"].toString() == QStringLiteral("user");
+        QString content = message["content"].toString().toHtmlEscaped();
+        content.replace('\n', QStringLiteral("<br>"));
+        const QString background = user ? QStringLiteral("#356BFF") : QStringLiteral("#F0F3F8");
+        const QString color = user ? QStringLiteral("#FFFFFF") : QStringLiteral("#263248");
+        const QString role = user ? QStringLiteral("我")
+            : QStringLiteral("<img src=':/netbar/images/ai_avatar.png' width='24' height='24'> AI 经营助手");
+        html += QStringLiteral("<table width='100%' cellspacing='0' cellpadding='6'><tr><td align='%1'>"
+            "<div style='color:#8A96A8;font-size:11px;'>%2</div>"
+            "<table width='82%' cellspacing='0' cellpadding='12' bgcolor='%3'><tr><td style='color:%4;'>%5</td></tr></table>"
+            "</td></tr></table>").arg(user ? QStringLiteral("right") : QStringLiteral("left"), role, background, color, content);
+    }
+    html += QStringLiteral("</body></html>");
+    m_chatBrowser->setHtml(html);
+    m_chatBrowser->verticalScrollBar()->setValue(m_chatBrowser->verticalScrollBar()->maximum());
 }
 
 QString MainWindow::money(qint64 fen) {
@@ -456,11 +641,8 @@ QString MainWindow::money(qint64 fen) {
 
 QString MainWindow::duration(qint64 seconds) {
     if (seconds < 0) seconds = 0;
-    const qint64 hours = seconds / 3600;
-    const qint64 minutes = seconds % 3600 / 60;
-    const qint64 secs = seconds % 60;
-    return QStringLiteral("%1:%2:%3").arg(hours, 2, 10, QChar('0'))
-        .arg(minutes, 2, 10, QChar('0')).arg(secs, 2, 10, QChar('0'));
+    return QStringLiteral("%1:%2:%3").arg(seconds / 3600, 2, 10, QChar('0'))
+        .arg(seconds % 3600 / 60, 2, 10, QChar('0')).arg(seconds % 60, 2, 10, QChar('0'));
 }
 
 QString MainWindow::dateTime(qint64 seconds) {

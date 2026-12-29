@@ -147,7 +147,12 @@ def main():
             client = Client()
 
             machines = assert_ok(client.request("machines"))
-            assert len(machines) == 6
+            assert len(machines) == 12
+            assert machines[0]["area"] == "大厅·标准区" and machines[0]["cpu"] == "i5-12400F"
+            assert machines[8]["area"] == "包间 A" and machines[8]["gpu"] == "RTX 4070"
+            assert machines[11]["area"] == "包间 B" and machines[11]["unit_price"] == 250
+            status = assert_ok(client.request("status"))
+            assert status["ai_connected"] and status["server_time"] > 0
 
             member_id = assert_ok(client.request("add_member", name="测试会员"))
             assert_ok(client.request("recharge", member_id=member_id, amount=50000))
@@ -164,6 +169,12 @@ def main():
             assert report["daily"] and report["monthly"] and report["machines"]
             assert sum(row["orders"] for row in report["daily"]) == 2
             assert sum(row["income"] for row in report["daily"]) == 200
+            assert all("seconds" in row for row in report["daily"] + report["monthly"])
+            assert {row["method"] for row in report["payments"]} == {"balance", "cash"}
+
+            room_session = assert_ok(client.request("start", machine_id=12, member_id=0))
+            room_fee = assert_ok(client.request("stop", session_id=room_session, method="qrcode"))["fee"]
+            assert room_fee == 250
 
             answer = assert_ok(client.request("ask_ai", question="分析营业情况", **{"from": 0}))["answer"]
             assert "模拟 AI 回答" in answer
@@ -197,9 +208,10 @@ def main():
             assert ui.poll() is None, "UI 离屏启动失败"
 
             print("PASS: 三端编译产物可运行")
-            print("PASS: 上机、重复占用拦截、会员/散客结算")
+            print("PASS: 12 机位配置、包间价格、上机、重复占用拦截、会员/散客结算")
             print("PASS: 余额提醒与自动下机、停机补算")
-            print("PASS: 日/月/机位报表、AI 问答链路、UI 离屏启动")
+            print("PASS: 日/月/机位报表、时长与支付方式聚合、连接状态")
+            print("PASS: AI 问答链路、图表 UI 离屏启动")
         except Exception:
             for name, log in (("服务端", server_log), ("AI 端", ai_log), ("UI", ui_log)):
                 log.flush()
