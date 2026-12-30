@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import signal
 import socket
+import sqlite3
+import uuid
 import struct
 import subprocess
 import sys
@@ -45,7 +47,18 @@ class Client:
         self.buffer = self.buffer[4 + length:]
         return json.loads(body)
 
+    def login(self, role="admin"):
+        hello = assert_ok(self.request("hello"))
+        if hello["setup"]:
+            return assert_ok(self.request("setup",password="test-admin",cashier="test-cashier"))
+        return assert_ok(self.request("login",role=role,password="test-"+role))
+
     def request(self, cmd, **fields):
+        if cmd == "recharge":
+            fields.setdefault("txn",str(uuid.uuid4()))
+        if cmd == "stop" and "quote" not in fields:
+            preview = assert_ok(self.request("preview",session_id=fields["session_id"]))
+            fields["quote"] = preview["quote"]
         request_id = str(self.next_id)
         self.next_id += 1
         self.sock.sendall(frame({"id": request_id, "cmd": cmd, **fields}))
@@ -151,6 +164,8 @@ def main():
             wait_port(9000, server)
             time.sleep(0.5)
             client = Client()
+            assert not client.request("members")["ok"]
+            assert client.login() == "admin"
 
             machines = assert_ok(client.request("machines"))
             assert len(machines) == 12
@@ -160,8 +175,13 @@ def main():
             status = assert_ok(client.request("status"))
             assert status["ai_connected"] and status["server_time"] > 0
 
+            other = Client()
+            assert not other.request("login",role="admin",password="wrong")["ok"]
+            assert other.login("cashier") == "cashier"
+            assert not other.request("save_pricing",rules=assert_ok(client.request("pricing")),actor="admin")["ok"]
+            assert not other.request("audit")["ok"]
             member_id = assert_ok(client.request("add_member", name="测试会员"))
-            assert_ok(client.request("recharge", member_id=member_id, amount=50000))
+            assert_ok(client.request("recharge", member_id=member_id, amount=2000))
             session_id = assert_ok(client.request("start", machine_id=1, member_id=member_id))
             duplicate = client.request("start", machine_id=1, member_id=0)
             assert not duplicate.get("ok"), duplicate
@@ -172,6 +192,11 @@ def main():
             assert_ok(client.request("stop", session_id=guest_session, method="cash"))
 
             report = assert_ok(client.request("report", **{"from": 0}))
+            dashboard = assert_ok(client.request("dashboard"))
+            assert dashboard["recharged"] == 2000
+            assert sum(r["income"] for r in dashboard["hourly"]) == 200
+            assert [r["name"] for r in dashboard["recent"]] == ["散客", "测试会员"]
+            assert "recent" not in report
             assert report["daily"] and report["monthly"] and report["machines"]
             assert sum(row["orders"] for row in report["daily"]) == 2
             assert sum(row["income"] for row in report["daily"]) == 200
@@ -229,19 +254,85 @@ def main():
             members = assert_ok(client.request("members"))
             assert next(row for row in members if row["id"] == low_member)["balance"] == 50
 
+            # 本金、赠送、会员折扣和套餐统一由服务端核算。
+            baseline = sum(r["income"] for r in assert_ok(client.request("report"))["daily"])
+            gold = assert_ok(client.request("add_member", name="套餐会员"))
+            txn = str(uuid.uuid4())
+            topup = assert_ok(other.request("recharge", member_id=gold, amount=10000, txn=txn))
+            other.close()
+            assert assert_ok(client.request("recharge",member_id=gold,amount=10000,txn=txn)) == topup
+            assert not client.request("recharge",member_id=gold,amount=999,txn=txn)["ok"]
+            assert len(assert_ok(client.request("history",search=txn))["rows"]) == 1
+            assert topup == {"amount": 10000, "bonus": 2500, "credited": 12500}
+            def account():
+                return next(m for m in assert_ok(client.request("members")) if m["id"] == gold)
+            assert account()["level"] == "白银" and account()["principal"] == 10000
+            sid = assert_ok(client.request("start", machine_id=1, member_id=gold))
+            assert assert_ok(client.request("machines"))[0]["rate"] == 95
+            cost = assert_ok(client.request("stop", session_id=sid))["fee"]
+            assert cost % 95 == 0
+            assert account()["bonus"] == 2500 - cost and account()["principal"] == 10000
+            assert_ok(client.request("recharge", member_id=gold, amount=20000))
+            assert account()["level"] == "黄金" and account()["paid"] == 30000
+            assert not client.request("start", machine_id=1, plan="不存在")["ok"]
+            rules = assert_ok(client.request("pricing"))
+            plan = rules["plans"][0]
+            fixed = assert_ok(client.request("start", machine_id=5, member_id=gold, plan=plan["name"]))
+            assert assert_ok(client.request("machines"))[4]["fee"] == 1500
+            quote = assert_ok(client.request("preview",session_id=fixed))
+            assert quote["plan_fee"] == 1500 and quote["timed"] == 0 and quote["bonus"] == 1500
+            assert not client.request("stop",session_id=fixed,quote="wrong")["ok"]
+            assert assert_ok(client.request("stop", session_id=fixed))["fee"] == 1500
+            assert account()["spent"] == 1500 + cost
+            detail = assert_ok(client.request("receipt",session_id=fixed))
+            assert detail["balance_after"] == account()["balance"] and detail["actor"] == "admin"
+            assert assert_ok(client.request("history",search="套餐",machine=5,method="balance"))["rows"][0]["id"]==fixed
+            assert not assert_ok(client.request("history",search="不存在"))["rows"]
+            assert any(r["actor"]=="cashier" for r in assert_ok(client.request("audit",search=txn))["rows"])
+            report = assert_ok(client.request("report"))
+            assert sum(r["income"] for r in report["daily"]) == baseline
+            assert report["credits"][0]["gifted"] == 8500
+            auto = assert_ok(client.request("start", machine_id=6, member_id=gold,
+                                            plan=plan["name"], stop_at_end=True))
+            convert = assert_ok(client.request("start", machine_id=7, plan=plan["name"]))
+            intact = assert_ok(client.request("start", machine_id=8, plan=plan["name"]))
+            plan["enabled"] = False
+            rules["rates"][6]["unit_price"] = 300
+            rules["gifts"][2]["bonus"] = 2600
+            updated = assert_ok(client.request("save_pricing", rules=rules))
+            assert not client.request("save_pricing", rules=rules)["ok"]
+            assert not client.request("start", machine_id=2, plan=plan["name"])["ok"]
+            updated["levels"][0]["enabled"] = False
+            assert not client.request("save_pricing", rules=updated)["ok"]
             recovery_session = assert_ok(client.request("start", machine_id=4, member_id=0))
             client.close()
             client = None
             stop_process(server)
             server = None
+            # 只移动临时库中两个套餐的截止时间，模拟关机期间到期。
+            with sqlite3.connect(temp_path / "netbar.db") as db:
+                db.execute("UPDATE session SET next_at=?,expires=? WHERE id IN (?,?)",
+                           (int(time.time()),int(time.time()),auto,convert))
             time.sleep(2.2)
             server = subprocess.Popen([str(SERVER), "1"], cwd=temp, stdout=server_log, stderr=subprocess.STDOUT)
             wait_port(9000, server)
             client = Client()
+            assert not client.request("members")["ok"]
+            assert client.login() == "admin"
             recovered = next(row for row in assert_ok(client.request("machines")) if row["id"] == 4)
             assert recovered["session_id"] == recovery_session and recovered["fee"] >= 300, recovered
             assert_ok(client.request("stop", session_id=recovery_session, method="qrcode"))
 
+            assert assert_ok(client.request("recharge",member_id=gold,amount=10000,txn=txn)) == topup
+            seats = assert_ok(client.request("machines"))
+            assert seats[5]["session_id"] is None and seats[6]["fee"] >= 1650, seats[5:8]
+            assert seats[6]["unit_price"] == 300 and seats[6]["rate"] == 150
+            assert seats[7]["fee"] == 1500 and seats[7]["session_id"] == intact
+            assert account()["spent"] == 3000 + cost
+            assert assert_ok(client.request("recharge", member_id=gold, amount=10000))["bonus"] == 2600
+            assert not assert_ok(client.request("pricing"))["plans"][0]["enabled"]
+            assert_ok(client.request("stop", session_id=convert, method="cash"))
+            assert_ok(client.request("stop", session_id=intact, method="cash"))
             ui = subprocess.Popen([str(CLIENT), "-platform", "offscreen"], cwd=temp,
                                   stdout=ui_log, stderr=subprocess.STDOUT)
             time.sleep(2)
@@ -253,6 +344,8 @@ def main():
                 content = log.read()
                 assert temporary_key not in content and "integration-test-key" not in content, "日志泄露了 API Key"
 
+            print("PASS: 登录、角色权限、操作日志、结算预览、流水筛选、跨重启充值去重")
+            print("PASS: 分账、会员折扣、套餐定价与到期恢复、运营规则保存和停用")
             print("PASS: 三端编译产物可运行")
             print("PASS: 12 机位配置、包间价格、上机、重复占用拦截、会员/散客结算")
             print("PASS: 余额提醒与自动下机、停机补算")

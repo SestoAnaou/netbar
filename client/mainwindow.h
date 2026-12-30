@@ -4,7 +4,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QMainWindow>
-#include <QTcpSocket>
+#include "network/apiclient.h"
 #include <functional>
 
 class FloorPlanWidget;
@@ -35,6 +35,39 @@ public:
 private:
     using Callback = std::function<void(const QJsonObject &)>;
 
+    void buildLogin();
+    void enterApp();
+    void recoverTopups();
+    void showHistory(bool logs=false);
+    void showReceipt(QJsonObject data, const QString &method, bool preview);
+    QStackedWidget *m_shell=nullptr;
+    QLabel *m_loginHint=nullptr;
+    QComboBox *m_role=nullptr;
+    QLineEdit *m_password=nullptr;
+    QLineEdit *m_cashierPassword=nullptr;
+    QPushButton *m_login=nullptr;
+    QPushButton *m_logout=nullptr;
+    QString m_actor;
+    bool m_setup=false;
+    bool m_checkingTopups=false;
+    qint64 m_timeOffset=0;
+    qint64 serverNow() const;
+    QWidget *createPricingPage();
+    void refreshPricing();
+    void showRules();
+    void editRule(int row);
+    void saveRules(const QJsonObject &config);
+    void updatePlans();
+    void updateBonusPreview();
+    QJsonObject m_rules;
+    QTableWidget *m_rulesTable = nullptr;
+    QComboBox *m_plan = nullptr;
+    QComboBox *m_expiry = nullptr;
+    QLabel *m_bonusPreview = nullptr;
+    QLabel *m_creditSummary = nullptr;
+    QLabel *m_ruleHint = nullptr;
+    QList<QPushButton *> m_presets;
+    QString m_ruleKey = "plans";
     void applyStyle();
     void buildUi();
     QWidget *createDashboardPage();
@@ -47,7 +80,7 @@ private:
     void connectToServer();
     void onConnected();
     void onDisconnected();
-    void onReadyRead();
+    void handleEvent(const QJsonObject &response);
     bool send(QJsonObject req, Callback callback = {});
     void refreshStatus();
     void notify(const QString &message, const QString &kind = QStringLiteral("info"));
@@ -95,10 +128,7 @@ private:
     static QString duration(qint64 seconds);
     static QString dateTime(qint64 seconds);
 
-    QTcpSocket m_socket;
-    QByteArray m_buffer;
-    quint64 m_nextId = 1;
-    QHash<QString, Callback> m_pending;
+    ApiClient m_socket;
     QTimer *m_refreshTimer = nullptr;
     QTimer *m_clockTimer = nullptr;
     QTimer *m_dashboardTimer = nullptr;
@@ -107,7 +137,6 @@ private:
     QJsonArray m_machines;
     QJsonArray m_members;
     QJsonObject m_report;
-    QJsonObject m_dashboardReport;
     int m_selectedMachineId = 0;
 
     QListWidget *m_navigation = nullptr;
@@ -118,13 +147,24 @@ private:
     QLabel *m_noticeLabel = nullptr;
 
     QLabel *m_todayIncomeValue = nullptr;
-    QLabel *m_todayDurationValue = nullptr;
+    QLabel *m_comparison = nullptr;
+    QLabel *m_machineCounts = nullptr;
+    QLabel *m_memberStats[3]{};
+    QLabel *m_reportStats[4]{};
+    QTableWidget *m_recent = nullptr;
+    QListWidget *m_alerts = nullptr;
+    QList<QPushButton *> m_tiles;
+    QWidget *m_drawer = nullptr;
+    QWidget *m_welcome = nullptr;
+    QHash<int, MachineCard *> m_gridCards;
+    void updateMemberCard();
+    void openMachine(int id);
     QLabel *m_onlineValue = nullptr;
     QLabel *m_utilizationValue = nullptr;
-    QLabel *m_warningValue = nullptr;
+
     QLabel *m_dashboardUpdated = nullptr;
     QChartView *m_dashboardTrendChart = nullptr;
-    QChartView *m_dashboardMachineChart = nullptr;
+    QChartView *m_ranking = nullptr;
 
     FloorPlanWidget *m_floorPlan = nullptr;
     QHash<int, MachineCard *> m_machineCards;
@@ -136,6 +176,7 @@ private:
     QLabel *m_machineRate = nullptr;
     QLabel *m_machineUser = nullptr;
     QLabel *m_machineStart = nullptr;
+    QLabel *m_countdown=nullptr;
     QLabel *m_machineDuration = nullptr;
     QLabel *m_machineFee = nullptr;
     QLabel *m_machineHint = nullptr;

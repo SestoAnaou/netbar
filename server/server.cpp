@@ -6,7 +6,7 @@
 Server::Server(Billing *billing, QObject *parent) : QObject(parent), m_billing(billing) {
     connect(&m_server, &QTcpServer::newConnection, this, &Server::onConnect);
     connect(billing, &Billing::event, this, [this](const QJsonObject &msg) {
-        for (auto *s : m_buffers.keys()) Protocol::send(s, msg);
+        for (auto *s : m_actors.keys()) Protocol::send(s, msg);
     });
 
     connect(&m_ai, &QTcpSocket::readyRead, this, &Server::onAiRead);
@@ -19,7 +19,7 @@ Server::Server(Billing *billing, QObject *parent) : QObject(parent), m_billing(b
 }
 
 bool Server::listen(quint16 port) {
-    // 暂无登录验证，只监听本机
+    // 本机收银工作站
     return m_server.listen(QHostAddress::LocalHost, port);
 }
 
@@ -51,6 +51,7 @@ void Server::onConnect() {
         m_buffers[s] = {};
         connect(s, &QTcpSocket::readyRead, this, [this, s] { onRead(s); });
         connect(s, &QTcpSocket::disconnected, this, [this, s] {
+            if (m_actors.contains(s)) m_billing->audit(m_actors.take(s),"退出","连接关闭");
             m_buffers.remove(s);
             for (auto it = m_pendingAi.begin(); it != m_pendingAi.end();) {
                 if (it->client == s) it = m_pendingAi.erase(it);
@@ -67,6 +68,19 @@ void Server::onRead(QTcpSocket *s) {
     QJsonObject req;
     bool bad = false;
     while (Protocol::take(buf, req, bad)) {   // 处理粘包
+        const auto cmd=req["cmd"].toString();
+        if (!m_actors.contains(s)) {
+            QJsonObject reply;
+            if (cmd=="hello") {
+                reply={{"ok",true},{"data",QJsonObject{{"setup",m_billing->needsSetup()}}}};
+            } else if (cmd=="login" || cmd=="setup") {
+                reply=m_billing->authenticate(req);
+                if (reply["ok"].toBool()) m_actors.insert(s,reply["data"].toString());
+            } else reply={{"ok",false},{"error","请先登录"}};
+            reply["id"]=req["id"];
+            Protocol::send(s,reply);
+            continue;
+        }
         if (req["cmd"].toString() == "status") {
             Protocol::send(s, QJsonObject{{"ok", true}, {"data", QJsonObject{
                 {"ai_connected", m_ai.state() == QAbstractSocket::ConnectedState},
@@ -89,7 +103,7 @@ void Server::onRead(QTcpSocket *s) {
             QJsonObject reportReq{{"cmd", "report"}};
             if (req.contains("from")) reportReq["from"] = req["from"];
             if (req.contains("to")) reportReq["to"] = req["to"];
-            const QJsonObject report = m_billing->handle(reportReq);
+            const QJsonObject report = m_billing->handle(reportReq,m_actors.value(s));
             const QString aiId = QUuid::createUuid().toString(QUuid::WithoutBraces);
             m_pendingAi[aiId] = {s, req["id"]};
             QJsonObject aiRequest{
@@ -112,7 +126,7 @@ void Server::onRead(QTcpSocket *s) {
             continue;
         }
 
-        QJsonObject res = m_billing->handle(req);
+        QJsonObject res = m_billing->handle(req,m_actors.value(s));
         res["id"] = req["id"];
         Protocol::send(s, res);
     }

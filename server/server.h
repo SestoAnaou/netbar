@@ -28,6 +28,7 @@ private:
 
     QTcpServer m_server;
     Billing *m_billing;
+    QHash<QTcpSocket *, QString> m_actors;
     QHash<QTcpSocket *, QByteArray> m_buffers;
 
     QTcpSocket m_ai;

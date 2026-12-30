@@ -37,7 +37,7 @@ MachineCard::MachineCard(QWidget *parent) : QFrame(parent) {
     setMinimumSize(90, 90);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     cardRegistry().insert(this);
-    breathAnimation();
+
     blinkAnimation();
 
     auto *layout = new QVBoxLayout(this);
@@ -64,7 +64,8 @@ MachineCard::MachineCard(QWidget *parent) : QFrame(parent) {
     layout->addWidget(m_fee);
     m_busy = new QProgressBar(this);
     m_busy->setObjectName(QStringLiteral("busyIndicator"));
-    m_busy->setRange(0, 0);
+    m_busy->setRange(0, 1);
+    m_busy->setValue(1);
     m_busy->setTextVisible(false);
     m_busy->setFixedHeight(4);
     layout->addWidget(m_busy);
@@ -72,20 +73,6 @@ MachineCard::MachineCard(QWidget *parent) : QFrame(parent) {
 
 MachineCard::~MachineCard() {
     cardRegistry().remove(this);
-}
-
-QVariantAnimation *MachineCard::breathAnimation() {
-    // 计费中呼吸灯：2.4s 周期，光晕透明度 25%–70%。
-    static QVariantAnimation *animation = nullptr;
-    if (!animation) {
-        animation = makeGlowAnimation(2400, 0.70);
-        QObject::connect(animation, &QVariantAnimation::valueChanged, qApp, [](const QVariant &) {
-            for (MachineCard *card : cardRegistry())
-                if (card->property("status").toString() == QLatin1String("active")) card->update();
-        });
-        animation->start();
-    }
-    return animation;
 }
 
 QVariantAnimation *MachineCard::blinkAnimation() {
@@ -109,14 +96,11 @@ void MachineCard::paintEvent(QPaintEvent *event) {
     const QString status = property("status").toString();
     QColor glowColor;
     double alpha = 0.0;
-    if (status == QLatin1String("active")) {
-        glowColor = QColor(QStringLiteral("#38BDF8"));
-        alpha = breathAnimation()->currentValue().toDouble();
-    } else if (status == QLatin1String("warning")) {
+    if (status == QLatin1String("warning")) {
         glowColor = QColor(QStringLiteral("#FB923C"));
         alpha = blinkAnimation()->currentValue().toDouble();
     } else if (m_hovered) {
-        glowColor = QColor(QStringLiteral("#22D3EE"));
+        glowColor = QColor(QStringLiteral("#A68AFF"));
         alpha = 0.35;
     }
     QPainter painter(this);
@@ -151,13 +135,15 @@ void MachineCard::leaveEvent(QEvent *event) {
     QFrame::leaveEvent(event);
 }
 
-void MachineCard::setData(const QJsonObject &machine, const QString &userName, bool lowBalance) {
+void MachineCard::setData(const QJsonObject &machine, const QString &userName, bool lowBalance, qint64 now) {
+    m_now=now;
+    const auto oldStatus = property("status");
     m_id = machine["id"].toInt();
     m_machine = machine;
     m_userName = userName;
     m_lowBalance = lowBalance;
     const bool active = machine["session_id"].isDouble();
-    const qint64 elapsed = active ? QDateTime::currentSecsSinceEpoch() - machine["start_time"].toInteger() : 0;
+    const qint64 elapsed = active ? qMax<qint64>(0,now-machine["start_time"].toInteger()) : 0;
     const qint64 hours = elapsed / 3600;
     const qint64 minutes = elapsed % 3600 / 60;
     const qint64 seconds = elapsed % 60;
@@ -174,20 +160,43 @@ void MachineCard::setData(const QJsonObject &machine, const QString &userName, b
                     : QStringLiteral("%1 元/单元").arg(machine["unit_price"].toInteger() / 100.0, 0, 'f', 2));
     setToolTip(QStringLiteral("%1\nCPU：%2\nGPU：%3\n内存：%4")
         .arg(machine["area"].toString(), machine["cpu"].toString(), machine["gpu"].toString(), machine["memory"].toString()));
-    m_busy->setVisible(active);
+    const auto next=machine["next_charge"].toInteger();
+    const auto expiry=machine["expires"].toInteger();
+    const auto rate=machine["rate"].toInteger();
+    const bool plan=expiry>now;
+    const bool member=machine["member_id"].toInt()>0;
+    m_countdown.clear();
+    if (active && next>0 && rate>0) {
+        const auto unit=machine["locked_unit"].toInteger();
+        const auto units=qMax<qint64>(0,machine["available"].toInteger()-fee)/rate;
+        const auto end=plan ? expiry : next+(member ? units*unit : 0);
+        const auto left=qMax<qint64>(0,end-now);
+        const auto span=plan || member ? end-machine["start_time"].toInteger() : unit;
+        const auto label=plan ? "套餐剩余" : member ? "余额可用" : "本单元剩余";
+        QString clock=QString("%1:%2:%3").arg(left/3600,2,10,QChar('0'))
+            .arg(left/60%60,2,10,QChar('0')).arg(left%60,2,10,QChar('0'));
+        m_countdown=QString(label)+"  "+clock;
+        m_time->setText((m_compact ? QString(plan?"套餐 ":"剩余 ") : QString(label)+" ")+clock);
+        setToolTip(toolTip()+QString("\n已用 %1 分钟 · %2 %3").arg(elapsed/60).arg(label,clock));
+        m_busy->setRange(0,1000);
+        m_busy->setValue(qBound(0,qRound(1000.0*left/qMax<qint64>(1,span)),1000));
+        if (plan && !lowBalance) m_status->setText("套餐");
+    }
+    m_busy->setVisible(active && next>0);
     setProperty("status", lowBalance ? "warning" : active ? "active" : "idle");
     m_status->setProperty("status", lowBalance ? "warning" : active ? "active" : "idle");
-    polish();
+    if (oldStatus != property("status")) polish();
 }
 
 void MachineCard::setSelected(bool selected) {
+    if (property("selected").toBool()==selected) return;
     setProperty("selected", selected);
     polish();
 }
 
 void MachineCard::resizeEvent(QResizeEvent *event) {
     QFrame::resizeEvent(event);
-    const bool compact = width() < 125;
+    const bool compact = width() < 158;
     if (compact == m_compact) return;
     m_compact = compact;
     auto *box = qobject_cast<QVBoxLayout *>(layout());
@@ -197,7 +206,7 @@ void MachineCard::resizeEvent(QResizeEvent *event) {
     }
     setProperty("compact", compact);
     polish();
-    if (!m_machine.isEmpty()) setData(m_machine, m_userName, m_lowBalance);
+    if (!m_machine.isEmpty()) setData(m_machine, m_userName, m_lowBalance,m_now);
 }
 
 void MachineCard::mousePressEvent(QMouseEvent *event) {

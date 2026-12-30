@@ -11,8 +11,9 @@ class MachineCard : public QFrame {
 public:
     explicit MachineCard(QWidget *parent = nullptr);
     ~MachineCard() override;
-    void setData(const QJsonObject &machine, const QString &userName, bool lowBalance);
+    void setData(const QJsonObject &machine, const QString &userName, bool lowBalance, qint64 now);
     void setSelected(bool selected);
+    QString countdown() const { return m_countdown; }
     int machineId() const { return m_id; }
 
 signals:
@@ -28,14 +29,16 @@ protected:
 
 private:
     void polish();
-    // 全局共享的呼吸/闪烁动画，避免每张卡各挂一条动画或阴影特效。
-    static QVariantAnimation *breathAnimation();
+    // 全局共享的闪烁动画，避免每张卡各挂一条动画或阴影特效。
+
     static QVariantAnimation *blinkAnimation();
 
+    qint64 m_now=0;
     int m_id = 0;
     bool m_compact = false;
     bool m_lowBalance = false;
     bool m_hovered = false;
+    QString m_countdown;
     QString m_userName;
     QJsonObject m_machine;
     QLabel *m_title = nullptr;

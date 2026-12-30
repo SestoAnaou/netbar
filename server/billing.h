@@ -14,16 +14,24 @@ class Billing : public QObject {
 public:
     explicit Billing(int unitSec, QObject *parent = nullptr);
     bool open(const QString &path, QString &err);
-    QJsonObject handle(const QJsonObject &req);
+    QJsonObject handle(const QJsonObject &req, const QString &actor = {});
+    bool needsSetup();
+    QJsonObject authenticate(const QJsonObject &req);
+    bool audit(const QString &actor, const QString &action, const QString &details);
+    void advanceTo(qint64 now);
 signals:
     void event(const QJsonObject &msg);   // 推送给所有UI端
 private:
-    struct Session { qint64 next; qint64 price; qint64 fee; int member; qint64 unit; };
+    struct Session { qint64 next; qint64 price; qint64 fee; int member; qint64 unit; QString expiryMethod; };
+    QJsonObject m_rules;
+    void watchPlan(int sid);
 
+    QJsonObject receipt(int sid);
+    QJsonObject history(const QJsonObject &req, bool logs);
     void onTimer();
     void chargeDue(qint64 now);
     void watchBalance(int sid);
-    bool stop(int sid, const QString &method, qint64 &fee, QString &err);
+    bool stop(int sid, const QString &method, qint64 &fee, QString &err, qint64 ended=0, const QString &actor="系统");
     void autoStop(int sid);
     QSqlQuery run(const QString &sql, const QVariantList &args = {});
     QJsonArray rows(const QString &sql, const QVariantList &args = {});
